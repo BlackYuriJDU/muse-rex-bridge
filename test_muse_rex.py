@@ -239,6 +239,16 @@ class Hardening2Test(unittest.TestCase):
             RexClient(runner=runner).sessions()
 
 
+class SetupGuideTest(unittest.TestCase):
+    def test_windows_guide_key_only_no_port_forward(self):
+        guide = muse_rex.windows_setup_guide("chris-pc", "chris")
+        self.assertIn("Tailscale", guide)
+        self.assertIn("OpenSSH.Server", guide)
+        self.assertIn("ssh://chris@chris-pc", guide)
+        self.assertIn("Do NOT port-forward", guide)
+        self.assertNotIn("password login for this, and never", guide.replace("do NOT enable password login",""))
+
+
 class MockModeTest(unittest.TestCase):
     def setUp(self):
         self.client = RexClient(runner=MockRunner(), mock=True)

@@ -560,6 +560,53 @@ class RexClient:
             return out
 
 
+def windows_setup_guide(host: str = "<your-pc>", user: str = "<you>") -> str:
+    """PowerShell onboarding for reaching a Windows PC + Rex over SSH.
+
+    The unmet need this addresses: Rex's Windows client is alpha and
+    home PCs sit behind NAT, so "let my assistant work in my PowerShell"
+    fails at setup, not at the bridge. This prints the exact, minimal,
+    key-only path: Tailscale for reachability, OpenSSH Server for
+    access, Rex server for sessions. No passwords, no port forwarding,
+    no plain HTTP.
+    """
+    return f"""muse-rex setup — Windows PC over SSH/Tailscale
+================================================
+
+Run these in an elevated PowerShell on your PC ({host}):
+
+1. Install Tailscale (reachability without port forwarding):
+     winget install Tailscale.Tailscale
+   Sign in, then note your PC's tailnet name/IP:  tailscale ip -4
+
+2. Enable OpenSSH Server (key-only login for your assistant):
+     Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+     Start-Service sshd
+     Set-Service -Name sshd -StartupType Automatic
+
+3. Add your assistant's PUBLIC key (never share a private key/password):
+     mkdir $env:USERPROFILE\\.ssh -Force
+     # paste the public key line into:
+     notepad $env:USERPROFILE\\.ssh\\authorized_keys
+   For admin accounts Windows uses instead:
+     C:\\ProgramData\\ssh\\administrators_authorized_keys
+   (lock that file down to Administrators + SYSTEM only)
+
+4. Install the Rex server (public today; Windows client is alpha):
+     winget install Superlogical.Rex   # or the MSI/zip from superlogical.com/rex
+     rex server start
+
+5. From the assistant side, point muse-rex at the PC:
+     export REX_SERVER="ssh://{user}@{host}"   # tailnet name or 100.x IP
+     muse-rex doctor
+     muse-rex sessions
+
+Safety: Tailscale + SSH keys only. Do NOT port-forward SSH/Rex to the
+internet, do NOT enable password login for this, and never expose Rex
+over plain HTTP — a Rex server trusts callers by connection.
+"""
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -630,6 +677,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_api.add_argument("--yes", action="store_true",
                        help="explicit approval for mutating/unknown methods")
 
+    p_setup = sub.add_parser(
+        "setup", help="print Windows PC onboarding (Tailscale + OpenSSH + Rex)")
+    p_setup.add_argument("--host", default="<your-pc>",
+                         help="PC tailnet name/IP to put in the guide")
+    p_setup.add_argument("--user", default="<you>",
+                         help="Windows username to put in the guide")
+
     return parser
 
 
@@ -680,6 +734,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             runner=runner,
             mock=args.mock,
         )
+        if args.command == "setup":
+            print(windows_setup_guide(args.host, args.user))
+            return 0
         if args.command == "doctor":
             report = client.doctor()
             _print_doctor(report, args.json)

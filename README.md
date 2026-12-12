@@ -39,6 +39,17 @@ muse-rex doctor            # check your Rex server
 Or run from a clone with no install: `python3 muse_rex.py ...`
 (standard library only, Python 3.9+).
 
+## Let your assistant into your Windows PC
+
+Rex's Windows client is alpha and home PCs sit behind NAT, so setup is
+where this fails for most people. `muse-rex setup` prints the exact
+key-only path — Tailscale for reachability, OpenSSH Server for access,
+Rex server for sessions, no port forwarding, no passwords:
+
+```bash
+muse-rex setup --host my-pc --user me
+```
+
 ## Live verification
 
 Verified on **2026-12-12** against the official **Rex 1.0.1** server
