@@ -31,10 +31,17 @@ The loop an assistant runs: `doctor` (is Rex reachable?) → `sessions`
 ## Install
 
 ```bash
-pip install git+https://github.com/cmaguire001/muse-rex-bridge
+pipx install git+https://github.com/cmaguire001/muse-rex-bridge
 muse-rex --mock sessions   # demo, no Rex needed
 muse-rex doctor            # check your Rex server
 ```
+
+`pipx` puts `muse-rex` on your PATH in its own isolated environment —
+no PATH surgery, upgrades with `pipx upgrade muse-rex-bridge`. No
+pipx? `pip install git+https://github.com/cmaguire001/muse-rex-bridge`
+works too. (PyPI publishing is wired up via Trusted Publishing; the
+install line becomes `pipx install muse-rex-bridge` once the first
+release is published.)
 
 Or run from a clone with no install: `python3 muse_rex.py ...`
 (standard library only, Python 3.9+).
