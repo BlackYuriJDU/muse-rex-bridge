@@ -120,7 +120,7 @@ backend of a future Muse custom connector/skill.
 | --- | --- |
 | `doctor` | Checks the `rex` binary exists and reports the server version; maps Rex exit codes to clear errors (especially *server unreachable*, with SSH/Tailscale hints). |
 | `sessions` | Lists Rex sessions (`rex ls --json`); `--json` for machine-readable output. |
-| `capture <block>` | Prints a terminal block's current screen. |
+| `capture <target>` | Prints a session's (label/id from `sessions`) or terminal block's current screen. |
 | `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
 | `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
 
@@ -168,7 +168,7 @@ no per-caller permission layer to fall back on. Therefore:
 4. **Read a pane, then (with approval) send input:**
 
    ```bash
-   python3 muse_rex.py capture block:<uuid>
+   python3 muse_rex.py capture <session-label>   # or block:<uuid>
    python3 muse_rex.py send my-session "run the tests" --yes
    ```
 
