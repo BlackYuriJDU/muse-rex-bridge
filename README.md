@@ -1,34 +1,40 @@
 # muse-rex-bridge
 
-A small, safety-first bridge from an AI assistant (built for
-[Muse](https://www.meta.ai/muse), usable by any agent or script) to
-[Rex](https://www.superlogical.com/rex), Superlogical's terminal/multiplexer
-for supervising coding agents.
+**Muse supervises your Rex agents — read anything, type only with
+your approval.**
 
-Rex sessions keep running on a Rex server — on your desktop, a dev box, or a
-homelab — while clients connect from wherever you are. This bridge wraps the
-official `rex` CLI so an assistant can see those sessions, read a pane's
-screen, and — **only with your explicit approval** — type into a terminal.
+[![PyPI](https://img.shields.io/pypi/v/muse-rex-bridge)](https://pypi.org/project/muse-rex-bridge/)
+[![Tests](https://github.com/cmaguire001/muse-rex-bridge/actions/workflows/tests.yml/badge.svg)](https://github.com/cmaguire001/muse-rex-bridge/actions/workflows/tests.yml)
+[![Clean-room setup](https://github.com/cmaguire001/muse-rex-bridge/actions/workflows/setup-apply-cleanroom.yml/badge.svg)](https://github.com/cmaguire001/muse-rex-bridge/actions/workflows/setup-apply-cleanroom.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> **Status: alpha prototype, live-tested.** The CLI, mock mode, and tests
-> are complete and working, and the bridge has been verified against a real
-> Rex server (see [Live verification](#live-verification)). The Rex for
-> Windows client is itself still in alpha at the time of writing, while the
-> Rex server is publicly available for Windows, Linux, FreeBSD, and macOS —
-> so you do not need the Windows client to use this bridge today (see
-> [Try it today](#try-it-today-without-the-windows-client)). Expect rough
-> edges and breaking changes.
+Your coding agents run in [Rex](https://www.superlogical.com/rex)
+sessions on your desktop, dev box, or homelab. Your assistant —
+[Muse](https://www.meta.ai/muse), or any agent or script — has no
+supported way to see them. This bridge wraps the official `rex` CLI
+over SSH/Tailscale so an assistant can list sessions, read a pane's
+screen, and, **only with your explicit approval**, type into a
+terminal.
 
-## Demo
+- **Safety is the feature.** Sending input refuses without `--yes`;
+  the API passthrough can't bypass that guard; targets are verified
+  before typing; pane output is capped and sanitized. See the
+  [security model](#security-model--read-this-first).
+- **Windows setup in a few clicks.** One command diagnoses the whole
+  stack (Tailscale, OpenSSH, firewall, keys, Rex), prints the exact
+  fix plan, and applies it after one consent prompt and one UAC
+  click — proven in CI on a deliberately sabotaged clean Windows
+  machine.
+- **Zero dependencies.** Python 3.9+ standard library only, with a
+  mock mode that demos the full loop without a Rex server.
 
 ![muse-rex-bridge demo: doctor, sessions, capture, and guarded send](demo.gif)
 
 The loop an assistant runs: `doctor` (is Rex reachable?) → `sessions`
 (what's running?) → `capture` (what does the pane say?) → `send --yes`
-(type, only with explicit human approval). No Rex handy?
-`python3 muse_rex.py --mock sessions` demos the same flow with canned data.
+(type, only with explicit human approval).
 
-## Install
+## Quickstart
 
 ```bash
 pipx install muse-rex-bridge
@@ -40,36 +46,36 @@ muse-rex doctor            # check your Rex server
 no PATH surgery, upgrades with `pipx upgrade muse-rex-bridge`. No
 pipx? `pip install muse-rex-bridge` works too. Published to PyPI via
 Trusted Publishing from GitHub Releases — no tokens, every release
-built and checked in CI.
+built and checked in CI. Or run from a clone with no install:
+`python3 muse_rex.py ...`.
 
-Or run from a clone with no install: `python3 muse_rex.py ...`
-(standard library only, Python 3.9+).
+## Hook up your Windows PC in a few clicks
 
-## Let your assistant into your Windows PC
-
-Rex's Windows client is alpha and home PCs sit behind NAT, so setup is
-where this fails for most people. `muse-rex setup` prints the exact
-key-only path — Tailscale for reachability, OpenSSH Server for access,
-Rex server for sessions, no port forwarding, no passwords:
+Rex's Windows client is alpha and home PCs sit behind NAT, so setup
+is where this fails for most people. The bridge automates it —
+key-only access over Tailscale, no port forwarding, no passwords:
 
 ```bash
-muse-rex setup --host my-pc --user me
+muse-rex setup --check        # diagnose: PASS/WARN/FAIL with fixes
+muse-rex setup --apply --dry-run   # print the exact fix plan
+muse-rex setup --apply --public-key 'ssh-ed25519 AAAA...'
 ```
 
-Already set up (or stuck halfway)? `muse-rex setup --check` is a
-read-only diagnostic of the whole stack — Tailscale, OpenSSH server,
-firewall rule, `authorized_keys` placement, PATH, Rex server, and
-sessions — printing PASS/WARN/FAIL with a specific fix for anything
-that fails. It never prints key contents or your tailnet address.
-`muse-rex setup --apply --dry-run` prints the exact, ordered fix
-plan for anything failing — tagged where a step needs admin rights
-or you personally — without changing anything. Drop `--dry-run` and
-`setup --apply` executes the non-manual steps after one consent
-prompt, relaunching elevated with a single UAC click if needed, then
-re-runs the check. Pass your assistant's public key with
-`--public-key 'ssh-ed25519 AAAA...'` and key installation is part of
-the plan; manual steps (Tailscale sign-in, creating a Rex session)
-are printed, never executed.
+`--apply` executes the non-manual steps (Tailscale install, OpenSSH
+Server, firewall rule, your assistant's public key with correct
+ACLs) after one consent prompt, relaunching elevated with a single
+UAC click if needed, then re-runs the check. Manual steps —
+Tailscale sign-in, Rex's own installer, creating a session — are
+printed, never executed. It never prints key contents or your
+tailnet address. Prefer to do it by hand?
+`muse-rex setup --host my-pc --user me` prints the full guide.
+
+> **Status: alpha, live-tested.** Verified against a real Rex 1.0.1
+> server on Windows and Linux, with setup proven in clean-room CI.
+> The Rex Windows client is itself in alpha; the Rex server is
+> public for Windows, Linux, FreeBSD, and macOS, so you don't need
+> the client to use this bridge today. Expect rough edges and
+> breaking changes.
 
 ## Backends: Rex and tmux
 
@@ -267,9 +273,14 @@ checklist. Do not "fix" reachability by exposing the server over plain HTTP.
 python3 -m unittest -v
 ```
 
-Stdlib `unittest` with a fake runner: session parsing, exit-code error
-mapping, the `send`/`api` approval guards, target/server validation,
-output sanitization, and full mock-mode CLI runs. No Rex installation needed.
+55 stdlib `unittest` tests with a fake runner: session parsing,
+exit-code error mapping, the `send`/`api` approval guards,
+target/server validation, output sanitization, setup
+check/plan/apply, packaging version sync, and full mock-mode CLI
+runs. No Rex installation needed. CI runs the matrix on
+Windows/macOS/Ubuntu x Python 3.9/3.11/3.13, plus a clean-room
+workflow that sabotages a fresh Windows runner's SSH stack and
+proves `setup --apply` repairs it.
 
 ## Roadmap
 
@@ -280,8 +291,12 @@ output sanitization, and full mock-mode CLI runs. No Rex installation needed.
   approve/deny card showing the exact text and target session.
 - **Muse custom connector/skill packaging** — wrap `RexClient` as a proper
   Muse connector so "check my Rex sessions" just works in chat.
-- **Windows-first polish** — setup docs and testing against the Rex for
-  Windows client as it moves from alpha to public release.
+- **Pairing flow** — one-time-code key handoff so the assistant's
+  public key never needs copy-pasting.
+- **Rex session auto-creation** — finish the last manual setup step
+  when the Rex CLI allows it.
+- **Windows client polish** — testing against the Rex for Windows
+  client as it moves from alpha to public release.
 
 ## Contributing
 
