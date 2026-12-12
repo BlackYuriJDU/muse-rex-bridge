@@ -1,7 +1,7 @@
 # Live-Rex smoke test on a real macOS runner (GitHub's Mac VMs --
 # macOS cannot legally run in a VM on non-Apple hardware, so CI is
-# the clean-room). Installs the actual Rex app via Homebrew cask,
-# starts its server, and drives the full bridge loop:
+# the clean-room). Installs the actual Rex app from Superlogical's
+# stable DMG, starts its server, and drives the full bridge loop:
 # doctor -> sessions -> capture -> guarded send -> capture.
 name: macos-live-rex
 
@@ -35,10 +35,23 @@ jobs:
           python -m pip install .
           muse-rex --version
 
-      - name: Install Rex app (Homebrew cask)
+      - name: Install Rex app (official DMG)
+        # No Homebrew cask exists (verified 2026-12-12: the first
+        # run passed only because that runner image happened to
+        # carry rex; the next runner did not). Use the stable DMG.
         run: |
-          brew install --cask rex-app || brew install --cask rex
-          which rex || ls /Applications | grep -i rex
+          if ! command -v rex >/dev/null; then
+            curl -fsSL -o /tmp/rex.dmg \
+              https://blob.superlogical.com/download/rex-app/stable/latest.dmg
+            hdiutil attach /tmp/rex.dmg -nobrowse -mountpoint /tmp/rex-mount
+            cp -R /tmp/rex-mount/Rex.app /Applications/
+            hdiutil detach /tmp/rex-mount
+            mkdir -p "$HOME/bin"
+            ln -sf "$(find /Applications/Rex.app -name rex -type f | head -1)" "$HOME/bin/rex"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/bin:$PATH"
+          fi
+          which rex
           rex version || true
 
       - name: Start Rex server and create a session

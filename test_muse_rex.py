@@ -451,6 +451,14 @@ class SetupApplyTest(unittest.TestCase):
         self.assertIn("New-NetFirewallRule",
                       by_code["firewall_missing"].command)
 
+    def test_rex_start_and_session_creation_are_executable(self):
+        by_code = muse_rex._SETUP_ACTIONS
+        self.assertFalse(by_code["rex_unreachable"].manual)
+        self.assertEqual(by_code["rex_unreachable"].command,
+                         "rex server start")
+        self.assertFalse(by_code["no_sessions"].manual)
+        self.assertEqual(by_code["no_sessions"].command, "rex new muse")
+
     def test_declined_consent_executes_nothing(self):
         calls = []
         result = muse_rex.apply_setup_plan(

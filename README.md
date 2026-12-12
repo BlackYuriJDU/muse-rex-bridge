@@ -65,7 +65,7 @@ muse-rex setup --apply --public-key 'ssh-ed25519 AAAA...'
 Server, firewall rule, your assistant's public key with correct
 ACLs) after one consent prompt, relaunching elevated with a single
 UAC click if needed, then re-runs the check. Manual steps —
-Tailscale sign-in, Rex's own installer, creating a session — are
+Tailscale sign-in and Rex's own installer — are
 printed, never executed. It never prints key contents or your
 tailnet address. Prefer to do it by hand?
 `muse-rex setup --host my-pc --user me` prints the full guide.
@@ -293,8 +293,6 @@ proves `setup --apply` repairs it.
   Muse connector so "check my Rex sessions" just works in chat.
 - **Pairing flow** — one-time-code key handoff so the assistant's
   public key never needs copy-pasting.
-- **Rex session auto-creation** — finish the last manual setup step
-  when the Rex CLI allows it.
 - **Windows client polish** — testing against the Rex for Windows
   client as it moves from alpha to public release.
 
