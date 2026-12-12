@@ -87,7 +87,7 @@ class ExitCodeMappingTest(unittest.TestCase):
         self.assertIn("not found", report["error"])
 
     def test_doctor_ok_reports_version(self):
-        runner = FakeRunner(RunResult(0, json.dumps({"version": "1.2.3"}), ""))
+        runner = FakeRunner(RunResult(0, json.dumps({"rex_version": "1.2.3", "platform": "linux_amd64"}), ""))
         client = RexClient(runner=runner, rex_bin="/bin/true")
         report = client.doctor()
         self.assertTrue(report["ok"])
@@ -110,8 +110,14 @@ class SendGuardTest(unittest.TestCase):
         client.send("pandas-fix", "run the tests", window=2, approved=True)
         self.assertEqual(
             runner.calls,
-            [["rex", "send", "-s", "pandas-fix", "-w", "2", "run the tests"]],
+            [["rex", "send", "-s", "pandas-fix", "-w", "2", "run the tests\n"]],
         )
+
+    def test_send_does_not_double_newline(self):
+        runner = FakeRunner(RunResult(0, "", ""))
+        client = RexClient(runner=runner)
+        client.send("pandas-fix", "run the tests\n", approved=True)
+        self.assertEqual(runner.calls[0][-1], "run the tests\n")
 
     def test_cli_send_without_yes_exits_2(self):
         err = io.StringIO()
@@ -182,7 +188,9 @@ class MockModeTest(unittest.TestCase):
     def test_mock_api(self):
         self.assertEqual(self.client.api("server.version")["mock"], True)
         view = self.client.api("session.view", session="pandas-fix")
-        self.assertEqual(view["session"]["label"], "pandas-fix")
+        self.assertEqual(view["label"], "pandas-fix")
+        block = view["windows"][0]["layers"][0]["blocks"][0]
+        self.assertEqual(block["creator_name"], "com.superlogical.terminal")
 
     def test_cli_mock_end_to_end(self):
         out = io.StringIO()

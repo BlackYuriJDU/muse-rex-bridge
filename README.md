@@ -10,12 +10,57 @@ homelab — while clients connect from wherever you are. This bridge wraps the
 official `rex` CLI so an assistant can see those sessions, read a pane's
 screen, and — **only with your explicit approval** — type into a terminal.
 
-> **Status: alpha prototype.** The CLI, mock mode, and tests are complete and
-> working. Live use depends on reaching a real Rex server (see
-> [Setup](#setup-with-a-real-rex-server)); the Rex for Windows client is
-> itself still in alpha at the time of writing, while the Rex server is
-> publicly available for Windows, Linux, FreeBSD, and macOS. Expect rough
+> **Status: alpha prototype, live-tested.** The CLI, mock mode, and tests
+> are complete and working, and the bridge has been verified against a real
+> Rex server (see [Live verification](#live-verification)). The Rex for
+> Windows client is itself still in alpha at the time of writing, while the
+> Rex server is publicly available for Windows, Linux, FreeBSD, and macOS —
+> so you do not need the Windows client to use this bridge today (see
+> [Try it today](#try-it-today-without-the-windows-client)). Expect rough
 > edges and breaking changes.
+
+## Live verification
+
+Verified on **2026-12-12** against the official **Rex 1.0.1** server
+(`linux_amd64`, API revision 31), running locally on a Unix socket only —
+no network listeners:
+
+- `doctor` reported the server reachable with version `1.0.1`.
+- `sessions` listed a real session created with `rex new`.
+- `api server.version` and `api session.view --session <label>` returned
+  the server's real JSON shapes.
+- `capture <block>` printed the pane's live screen.
+- `send` without `--yes` refused and executed nothing; `send --yes`
+  typed a command that executed in the pane, and a follow-up `capture`
+  showed its output.
+
+Two bugs found by live testing and fixed: `rex send` adds no newline, so
+the bridge now appends one (otherwise commands sit unexecuted at the
+prompt); and `server.version` reports `rex_version`, not `version`, which
+`doctor` now reads correctly. Mock data mirrors the real JSON shapes.
+
+## Try it today without the Windows client
+
+The Windows *client app* is in alpha, but the Rex *server* is public —
+and this bridge talks to the server, not the app. So on Windows (or Linux)
+you can use it now:
+
+1. Install the Rex server from Superlogical's official docs:
+   <https://www.superlogical.com/rex/docs/installation>
+2. Start it and create a session with the `rex` CLI (`rex server start`,
+   then `rex new my-session`). For access from another machine, use SSH
+   or `rex server start --tailscale` — never plain HTTP (see
+   [Security model](#security-model--read-this-first)).
+3. Point the bridge at it and check:
+
+   ```bash
+   export REX_BIN="C:\path\to\rex.exe"   # or wherever rex landed
+   python3 muse_rex.py doctor
+   python3 muse_rex.py sessions
+   ```
+
+When the Windows client reaches you, the same server and sessions are
+simply there in the app — nothing about the bridge setup changes.
 
 ## Try it now (mock mode, no Rex required)
 
@@ -76,7 +121,7 @@ backend of a future Muse custom connector/skill.
 | `doctor` | Checks the `rex` binary exists and reports the server version; maps Rex exit codes to clear errors (especially *server unreachable*, with SSH/Tailscale hints). |
 | `sessions` | Lists Rex sessions (`rex ls --json`); `--json` for machine-readable output. |
 | `capture <block>` | Prints a terminal block's current screen. |
-| `send <session> <text> [--window N] --yes` | Types into a terminal. **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
+| `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
 | `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
 
 Global options: `--rex-bin` / `REX_BIN`, `--server` / `REX_SERVER`,

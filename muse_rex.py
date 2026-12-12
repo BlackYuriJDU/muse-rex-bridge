@@ -44,7 +44,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -179,15 +179,50 @@ class MockRunner:
             return RunResult(2, "", "mock: api call needs a method")
         method = tail[0]
         if method == "server.version":
-            return RunResult(0, json.dumps({"version": "0.0.0-mock", "mock": True}), "")
+            return RunResult(0, json.dumps({
+                    "rex_version": "0.0.0-mock",
+                    "platform": "mock",
+                    "commit": "mock",
+                    "built_at": "1970-01-01T00:00:00Z",
+                    "dirty": False,
+                    "api_revision": 31,
+                    "mock": True,
+                }), "")
         if method == "session.view":
+            block_id = next(iter(MOCK_SCREENS))
             return RunResult(
                 0,
                 json.dumps(
                     {
                         "mock": True,
-                        "session": MOCK_SESSIONS["sessions"][0],
-                        "windows": [{"label": "agent", "blocks": list(MOCK_SCREENS)}],
+                        "revision": 1,
+                        "session_id": MOCK_SESSIONS["sessions"][0]["session_id"],
+                        "label": MOCK_SESSIONS["sessions"][0]["label"],
+                        "active_window_id": "window:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                        "windows": [
+                            {
+                                "window_id": "window:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                "label": "agent",
+                                "focused_block_id": block_id,
+                                "layers": [
+                                    {
+                                        "layer_id": "layer:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                        "kind": "tiled",
+                                        "bounds": [0, 0, 1, 1],
+                                        "layout": {"rect": [0, 0, 1, 1],
+                                                   "block_id": block_id},
+                                        "blocks": [
+                                            {
+                                                "block_id": block_id,
+                                                "label": "shell",
+                                                "creator_name": "com.superlogical.terminal",
+                                                "flavor": "com.superlogical.terminal.shell",
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
                     }
                 ),
                 "",
@@ -310,7 +345,8 @@ class RexClient:
                 ]
             return report
         if isinstance(version, dict):
-            report["version"] = version.get("version", version)
+            report["version"] = version.get(
+                "rex_version", version.get("version", version))
         else:
             report["version"] = version
         report["ok"] = True
@@ -349,6 +385,11 @@ class RexClient:
             )
         if not session.strip():
             raise RexError("send needs a session id or label")
+        # `rex send` types TEXT exactly, with no newline added (verified
+        # against Rex 1.0.1, 2026-12-12): without one, a command sits
+        # unexecuted at the prompt. Append a newline unless present.
+        if not text.endswith("\n"):
+            text += "\n"
         args = ["send", "-s", session]
         if window is not None:
             args += ["-w", str(window)]
