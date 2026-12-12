@@ -3,7 +3,9 @@
 import io
 import sys
 import json
+import re
 import unittest
+from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 
 import muse_rex
@@ -594,6 +596,17 @@ class MockModeTest(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("pandas-fix", text)
         self.assertIn("mock", text.lower())
+
+
+class PackagingTest(unittest.TestCase):
+    def test_pyproject_version_matches_module_version(self):
+        # A drift here means pip serves a stale cached build under an
+        # old version number (bit us at 0.2.0); keep them locked.
+        pyproject = (Path(__file__).parent / "pyproject.toml").read_text(
+            encoding="utf-8")
+        match = re.search(r'^version = "([^"]+)"', pyproject, re.M)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), muse_rex.__version__)
 
 
 if __name__ == "__main__":

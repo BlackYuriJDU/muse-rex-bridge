@@ -7,12 +7,14 @@ name = "muse-rex-bridge"
 version = "0.5.1"
 description = "Bridge Muse (or any AI assistant) to Rex terminal sessions over SSH/Tailscale"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.9"
 authors = [{ name = "Chris Maguire" }]
 keywords = ["rex", "superlogical", "terminal", "ai-agents", "muse"]
 classifiers = [
+  "Development Status :: 3 - Alpha",
   "Environment :: Console",
+  "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Topic :: Terminals",
