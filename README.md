@@ -19,6 +19,15 @@ screen, and — **only with your explicit approval** — type into a terminal.
 > [Try it today](#try-it-today-without-the-windows-client)). Expect rough
 > edges and breaking changes.
 
+## Demo
+
+![muse-rex-bridge demo: doctor, sessions, capture, and guarded send](demo.gif)
+
+The loop an assistant runs: `doctor` (is Rex reachable?) → `sessions`
+(what's running?) → `capture` (what does the pane say?) → `send --yes`
+(type, only with explicit human approval). No Rex handy?
+`python3 muse_rex.py --mock sessions` demos the same flow with canned data.
+
 ## Live verification
 
 Verified on **2026-12-12** against the official **Rex 1.0.1** server
