@@ -42,10 +42,10 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.1.1"
+__version__ = "0.3.0"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -715,6 +715,203 @@ over plain HTTP — a Rex server trusts callers by connection.
 """
 
 
+@dataclass
+class SetupCheck:
+    """One read-only setup diagnostic: PASS, WARN, FAIL, or SKIP."""
+
+    name: str
+    status: str
+    detail: str
+    fix: str = ""
+
+
+# One PowerShell probe for the Windows-only stack. It reports service,
+# firewall, and authorized_keys *sizes* only -- never key contents.
+_WINDOWS_PROBE = (
+    "$sshd = Get-Service sshd -ErrorAction SilentlyContinue; "
+    "$rule = Get-NetFirewallRule -Name OpenSSH-Server-In-TCP "
+    "-ErrorAction SilentlyContinue; "
+    "[pscustomobject]@{ "
+    "sshd_status = if ($sshd) { $sshd.Status.ToString() } else { 'missing' }; "
+    "sshd_start = if ($sshd) { $sshd.StartType.ToString() } else { 'missing' }; "
+    "firewall = if ($rule) { $rule.Enabled.ToString() } else { 'missing' }; "
+    "admin_key_bytes = if (Test-Path "
+    "C:\\ProgramData\\ssh\\administrators_authorized_keys) "
+    "{ (Get-Item C:\\ProgramData\\ssh\\administrators_authorized_keys).Length } "
+    "else { -1 }; "
+    "user_key_bytes = if (Test-Path $env:USERPROFILE\\.ssh\\authorized_keys) "
+    "{ (Get-Item $env:USERPROFILE\\.ssh\\authorized_keys).Length } "
+    "else { -1 } } | ConvertTo-Json -Compress"
+)
+
+
+def run_setup_checks(
+    runner: Runner,
+    *,
+    which: Callable[[str], Optional[str]] = shutil.which,
+    exists: Callable[[str], bool] = os.path.exists,
+    platform_name: Optional[str] = None,
+    doctor: Optional[dict] = None,
+    session_count: Optional[int] = None,
+    mock: bool = False,
+) -> list[SetupCheck]:
+    """Diagnose this PC's muse-rex setup. Read-only; changes nothing.
+
+    Every external probe goes through the injectable *runner* / *which* /
+    *exists* callables so the checklist is unit-testable without a real
+    Windows PC. Details never include key contents or tailnet addresses.
+    """
+    checks: list[SetupCheck] = []
+    platform_name = sys.platform if platform_name is None else platform_name
+    is_windows = platform_name.startswith("win")
+
+    if mock:
+        checks.append(SetupCheck(
+            "host stack", "SKIP", "mock mode: no host probes run"))
+    elif not is_windows:
+        checks.append(SetupCheck(
+            "platform", "SKIP",
+            f"{platform_name}: host checks target a Windows PC",
+            "run `muse-rex setup --check` on the Windows PC itself"))
+    else:
+        checks.append(SetupCheck("platform", "PASS", "Windows"))
+
+        tailscale = which("tailscale") or (
+            r"C:\Program Files\Tailscale\tailscale.exe"
+            if exists(r"C:\Program Files\Tailscale\tailscale.exe") else None)
+        if not tailscale:
+            checks.append(SetupCheck(
+                "tailscale", "FAIL", "not installed",
+                "winget install -e --id Tailscale.Tailscale, then sign in"))
+        else:
+            result = runner([tailscale, "ip", "-4"])
+            if result.returncode == 0 and result.stdout.strip().startswith("100."):
+                checks.append(SetupCheck(
+                    "tailscale", "PASS", "installed, tailnet address assigned"))
+            else:
+                checks.append(SetupCheck(
+                    "tailscale", "FAIL",
+                    "installed but no tailnet address (signed in?)",
+                    "open Tailscale, sign in, and approve this device"))
+
+        probe = runner([which("powershell") or "powershell",
+                        "-NoProfile", "-Command", _WINDOWS_PROBE])
+        try:
+            facts = json.loads(probe.stdout) if probe.returncode == 0 else None
+        except ValueError:
+            facts = None
+        if not isinstance(facts, dict):
+            checks.append(SetupCheck(
+                "windows services", "FAIL",
+                "PowerShell probe failed; sshd/firewall/keys unknown",
+                "run `muse-rex setup` and follow steps 2-4"))
+        else:
+            status = str(facts.get("sshd_status", "missing"))
+            start = str(facts.get("sshd_start", "missing"))
+            if status == "Running" and start == "Automatic":
+                checks.append(SetupCheck(
+                    "openssh server", "PASS", "sshd running, starts automatically"))
+            elif status == "Running":
+                checks.append(SetupCheck(
+                    "openssh server", "WARN",
+                    f"sshd running but startup is {start}, not Automatic",
+                    "Set-Service sshd -StartupType Automatic (elevated)"))
+            else:
+                checks.append(SetupCheck(
+                    "openssh server", "FAIL", f"sshd is {status}",
+                    "install/start OpenSSH Server: `muse-rex setup` step 2 "
+                    "(elevated PowerShell)"))
+
+            if str(facts.get("firewall")) == "True":
+                checks.append(SetupCheck(
+                    "firewall", "PASS", "OpenSSH-Server-In-TCP rule enabled"))
+            else:
+                checks.append(SetupCheck(
+                    "firewall", "FAIL", "SSH inbound rule missing or disabled",
+                    "add the OpenSSH-Server-In-TCP rule: "
+                    "`muse-rex setup` step 3 (elevated)"))
+
+            admin_bytes = facts.get("admin_key_bytes", -1)
+            user_bytes = facts.get("user_key_bytes", -1)
+            if isinstance(admin_bytes, int) and admin_bytes > 0:
+                checks.append(SetupCheck(
+                    "authorized_keys", "PASS",
+                    "key present in administrators_authorized_keys "
+                    "(contents not shown)"))
+            elif isinstance(user_bytes, int) and user_bytes > 0:
+                checks.append(SetupCheck(
+                    "authorized_keys", "PASS",
+                    "key present in ~/.ssh/authorized_keys "
+                    "(contents not shown); note administrator accounts "
+                    "must use administrators_authorized_keys instead"))
+            else:
+                checks.append(SetupCheck(
+                    "authorized_keys", "FAIL", "no SSH public key installed",
+                    "add your assistant's public key: `muse-rex setup` "
+                    "step 4 (admin accounts use "
+                    "administrators_authorized_keys + icacls)"))
+
+    if not mock:
+        if which("muse-rex"):
+            checks.append(SetupCheck(
+                "muse-rex on PATH", "PASS", "runs by name in this terminal"))
+        else:
+            checks.append(SetupCheck(
+                "muse-rex on PATH", "WARN",
+                "not found on PATH for this process",
+                "reopen the terminal; if still missing, install with "
+                "pipx so PATH is handled for you"))
+
+    if doctor is None:
+        checks.append(SetupCheck("rex server", "SKIP", "not probed"))
+    elif doctor.get("ok"):
+        version = doctor.get("version")
+        checks.append(SetupCheck(
+            "rex server", "PASS",
+            "reachable" + (f", version {version}" if version else "")))
+    else:
+        checks.append(SetupCheck(
+            "rex server", "FAIL",
+            str(doctor.get("error") or "unreachable").split(". ")[0],
+            "run `muse-rex doctor` for hints; is the Rex server started?"))
+
+    if session_count is None:
+        checks.append(SetupCheck("rex sessions", "SKIP", "not probed"))
+    elif session_count > 0:
+        checks.append(SetupCheck(
+            "rex sessions", "PASS", f"{session_count} session(s) available"))
+    else:
+        checks.append(SetupCheck(
+            "rex sessions", "WARN", "server reachable but no sessions",
+            "create a session in Rex, then re-run this check"))
+
+    return checks
+
+
+def format_setup_checks(checks: Sequence[SetupCheck]) -> str:
+    """Human-readable PASS/WARN/FAIL/SKIP checklist with fixes."""
+    lines = ["muse-rex setup --check (read-only; nothing was changed)"]
+    for check in checks:
+        lines.append(f"  [{check.status}] {check.name} - {check.detail}")
+        if check.fix and check.status != "PASS":
+            lines.append(f"         fix: {check.fix}")
+    counts = {status: sum(1 for c in checks if c.status == status)
+              for status in ("PASS", "WARN", "FAIL", "SKIP")}
+    lines.append(
+        "  summary: " + ", ".join(
+            f"{count} {status.lower()}" for status, count in counts.items()
+            if count))
+    if counts["FAIL"]:
+        lines.append("  next: fix the FAIL items above, then re-run "
+                     "`muse-rex setup --check`.")
+    elif counts["WARN"]:
+        lines.append("  next: usable now; clear the WARN items when ready.")
+    else:
+        lines.append("  next: setup looks complete - try "
+                     "`muse-rex sessions`.")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -794,6 +991,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="PC tailnet name/IP to put in the guide")
     p_setup.add_argument("--user", default="<you>",
                          help="Windows username to put in the guide")
+    p_setup.add_argument("--check", action="store_true",
+                         help="diagnose this PC's setup (read-only) "
+                              "instead of printing the guide")
 
     return parser
 
@@ -844,8 +1044,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       rex_bin=args.rex_bin, server=args.server,
                       runner=runner, mock=args.mock))
         if args.command == "setup":
-            print(windows_setup_guide(args.host, args.user))
-            return 0
+            if not args.check:
+                print(windows_setup_guide(args.host, args.user))
+                return 0
+            doctor = client.doctor()
+            try:
+                session_count: Optional[int] = len(client.sessions())
+            except RexError:
+                session_count = None
+            checks = run_setup_checks(
+                runner, doctor=doctor, session_count=session_count,
+                mock=args.mock)
+            if args.json:
+                print(json.dumps(
+                    {"checks": [asdict(c) for c in checks]}, indent=2))
+            else:
+                print(format_setup_checks(checks))
+            return 1 if any(c.status == "FAIL" for c in checks) else 0
         if args.command == "doctor":
             report = client.doctor()
             _print_doctor(report, args.json)

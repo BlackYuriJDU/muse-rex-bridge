@@ -255,6 +255,73 @@ class SetupGuideTest(unittest.TestCase):
         self.assertNotIn("password login for this, and never", guide.replace("do NOT enable password login",""))
 
 
+class SetupCheckTest(unittest.TestCase):
+    def _runner(self, facts):
+        def runner(argv):
+            argv = list(argv)
+            if argv[1:] == ["ip", "-4"]:
+                return RunResult(0, "100.64.0.1\n", "")
+            if "-Command" in argv:
+                return RunResult(0, json.dumps(facts), "")
+            raise AssertionError(f"unexpected command: {argv}")
+        return runner
+
+    def test_all_pass_on_healthy_windows_pc(self):
+        facts = {"sshd_status": "Running", "sshd_start": "Automatic",
+                 "firewall": "True", "admin_key_bytes": 98,
+                 "user_key_bytes": -1}
+        checks = muse_rex.run_setup_checks(
+            self._runner(facts),
+            which=lambda name: f"C:\\bin\\{name}.exe",
+            exists=lambda path: True,
+            platform_name="win32",
+            doctor={"ok": True, "version": "1.0.1"},
+            session_count=1)
+        self.assertTrue(all(c.status == "PASS" for c in checks), checks)
+        text = muse_rex.format_setup_checks(checks)
+        self.assertIn("[PASS] tailscale", text)
+        self.assertNotIn("100.64.0.1", text)  # never print the address
+
+    def test_failures_come_with_fixes(self):
+        facts = {"sshd_status": "missing", "sshd_start": "missing",
+                 "firewall": "missing", "admin_key_bytes": -1,
+                 "user_key_bytes": -1}
+        checks = muse_rex.run_setup_checks(
+            self._runner(facts),
+            which=lambda name: None,
+            exists=lambda path: False,
+            platform_name="win32",
+            doctor={"ok": False, "error": "server unreachable. More."},
+            session_count=0)
+        by_name = {c.name: c for c in checks}
+        for name in ("tailscale", "openssh server", "firewall",
+                     "authorized_keys", "rex server"):
+            self.assertEqual(by_name[name].status, "FAIL", name)
+            self.assertTrue(by_name[name].fix, name)
+        self.assertEqual(by_name["rex sessions"].status, "WARN")
+        self.assertEqual(by_name["muse-rex on PATH"].status, "WARN")
+        self.assertIn("fix:", muse_rex.format_setup_checks(checks))
+
+    def test_non_windows_skips_host_checks(self):
+        checks = muse_rex.run_setup_checks(
+            lambda argv: (_ for _ in ()).throw(
+                AssertionError("no host probes off Windows")),
+            which=lambda name: "/usr/bin/muse-rex",
+            platform_name="linux",
+            doctor={"ok": True, "version": "1.0.1"},
+            session_count=2)
+        self.assertFalse(any(c.status == "FAIL" for c in checks))
+        self.assertEqual(checks[0].status, "SKIP")
+
+    def test_cli_mock_setup_check(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                muse_rex.main(["--mock", "setup", "--check"]), 0)
+        self.assertIn("[SKIP] host stack", out.getvalue())
+        self.assertIn("[PASS] rex server", out.getvalue())
+
+
 class TmuxBackendTest(unittest.TestCase):
     def test_tmux_send_guarded_and_literal(self):
         calls=[]
