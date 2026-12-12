@@ -708,8 +708,9 @@ def windows_setup_guide(host: str = "<your-pc>", user: str = "<you>") -> str:
      mkdir $env:USERPROFILE\\.ssh -Force
      Add-Content $env:USERPROFILE\\.ssh\\authorized_keys "<public key line>"
 
-5. Install the Rex server (public today; Windows client is alpha):
-     winget install Superlogical.Rex   # or the MSI/zip from superlogical.com/rex
+5. Install the Rex server (public today; Windows client is alpha).
+   Rex is not on winget (verified 2026-12-12); use the installer
+   from https://www.superlogical.com/rex/docs/installation, then:
      rex server start
 
 6. From the assistant side, point muse-rex at the PC:
@@ -1004,12 +1005,15 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
         "not found, reinstall with pipx so PATH is handled for you",
         "pipx install muse-rex-bridge",
         manual=True),
+    # Rex is not published on winget (clean-room CI verified
+    # 2026-12-12: "No package found"), so this stays manual until
+    # Superlogical ships a package-manager install.
     "rex_binary_missing": SetupAction(
         "rex_binary_missing",
-        "Install the Rex server",
-        "winget install -e --id Superlogical.Rex --silent "
-        "--accept-source-agreements --accept-package-agreements",
-        needs_admin=True),
+        "Install the Rex server from "
+        "https://www.superlogical.com/rex/docs/installation, then "
+        "run `rex server start`",
+        manual=True),
     "rex_unreachable": SetupAction(
         "rex_unreachable",
         "Start the Rex server, then re-run `muse-rex doctor`",

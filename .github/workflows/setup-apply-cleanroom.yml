@@ -95,6 +95,7 @@ jobs:
             exit 1
           }
           Write-Host "SSH stack PASS: sshd, firewall, authorized_keys"
+          exit 0
 
       - name: Second apply must be idempotent for core actions
         shell: pwsh
