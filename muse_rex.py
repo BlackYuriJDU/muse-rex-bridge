@@ -664,30 +664,40 @@ def windows_setup_guide(host: str = "<your-pc>", user: str = "<you>") -> str:
     return f"""muse-rex setup — Windows PC over SSH/Tailscale
 ================================================
 
-Run these in an elevated PowerShell on your PC ({host}):
+0. Open ELEVATED PowerShell first (Win+X -> Terminal (Admin)).
+   Verify — must print True, or nothing below will install:
+     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 1. Install Tailscale (reachability without port forwarding):
-     winget install Tailscale.Tailscale
-   Sign in, then note your PC's tailnet name/IP:  tailscale ip -4
+     winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements
+   Sign in, reopen PowerShell (PATH refresh), note the address:
+     tailscale ip -4        # or: & "C:\\Program Files\\Tailscale\\tailscale.exe" ip -4
 
 2. Enable OpenSSH Server (key-only login for your assistant):
      Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
      Start-Service sshd
      Set-Service -Name sshd -StartupType Automatic
+     Get-Service sshd       # must show Running; if the service does
+                            # not exist, step 0/2 did not really run
 
-3. Add your assistant's PUBLIC key (never share a private key/password):
+3. Allow SSH through Windows Firewall (Tailscale interface included):
+     New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22
+
+4. Add your assistant's PUBLIC key (never share a private key/password).
+   GOTCHA: for ADMINISTRATOR accounts Windows sshd ignores
+   ~\\.ssh\\authorized_keys and reads only this file:
+     Add-Content C:\\ProgramData\\ssh\\administrators_authorized_keys "<public key line>"
+     icacls C:\\ProgramData\\ssh\\administrators_authorized_keys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"
+     Restart-Service sshd
+   For a non-admin account instead:
      mkdir $env:USERPROFILE\\.ssh -Force
-     # paste the public key line into:
-     notepad $env:USERPROFILE\\.ssh\\authorized_keys
-   For admin accounts Windows uses instead:
-     C:\\ProgramData\\ssh\\administrators_authorized_keys
-   (lock that file down to Administrators + SYSTEM only)
+     Add-Content $env:USERPROFILE\\.ssh\\authorized_keys "<public key line>"
 
-4. Install the Rex server (public today; Windows client is alpha):
+5. Install the Rex server (public today; Windows client is alpha):
      winget install Superlogical.Rex   # or the MSI/zip from superlogical.com/rex
      rex server start
 
-5. From the assistant side, point muse-rex at the PC:
+6. From the assistant side, point muse-rex at the PC:
      export REX_SERVER="ssh://{user}@{host}"   # tailnet name or 100.x IP
      muse-rex doctor
      muse-rex sessions
