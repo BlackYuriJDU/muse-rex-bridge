@@ -1,0 +1,67 @@
+# Live-Rex smoke test on a real macOS runner (GitHub's Mac VMs --
+# macOS cannot legally run in a VM on non-Apple hardware, so CI is
+# the clean-room). Installs the actual Rex app via Homebrew cask,
+# starts its server, and drives the full bridge loop:
+# doctor -> sessions -> capture -> guarded send -> capture.
+name: macos-live-rex
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - muse_rex.py
+      - .github/workflows/macos-live-rex.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-live-rex-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-rex:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install muse-rex-bridge
+        run: |
+          python -m pip install .
+          muse-rex --version
+
+      - name: Install Rex app (Homebrew cask)
+        run: |
+          brew install --cask rex-app || brew install --cask rex
+          which rex || ls /Applications | grep -i rex
+          rex version || true
+
+      - name: Start Rex server and create a session
+        run: |
+          rex server start || true
+          sleep 3
+          rex server status || true
+          rex new ci-smoke || rex new || true
+          rex ls --json || rex ls || true
+
+      - name: Bridge loop against live Rex
+        run: |
+          set -x
+          muse-rex doctor
+          muse-rex sessions
+          muse-rex capture ci-smoke || muse-rex sessions --json
+          # Guarded send must refuse without --yes, then execute with it.
+          if muse-rex send ci-smoke "echo muse-rex-macos-smoke"; then
+            echo "::error::send without --yes was not refused"
+            exit 1
+          fi
+          muse-rex send ci-smoke "echo muse-rex-macos-smoke" --yes
+          sleep 2
+          muse-rex capture ci-smoke | tee capture.log
+          grep -q "muse-rex-macos-smoke" capture.log
+          echo "macOS live-Rex smoke PASS"
