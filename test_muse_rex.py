@@ -438,6 +438,17 @@ class SetupApplyTest(unittest.TestCase):
         self.assertIn("'ssh-ed25519 AAAABBBBCCCC'", key_action.command)
         self.assertNotIn("<public key line>", key_action.command)
 
+    def test_planned_commands_are_installer_safe(self):
+        by_code = muse_rex._SETUP_ACTIONS
+        # winget installs must be silent/agreement-accepted so apply
+        # never hangs on an installer prompt (stdin is DEVNULL).
+        self.assertIn("--silent", by_code["tailscale_missing"].command)
+        # Disabled-rule case: enable-or-create, not create-only.
+        self.assertIn("Enable-NetFirewallRule",
+                      by_code["firewall_missing"].command)
+        self.assertIn("New-NetFirewallRule",
+                      by_code["firewall_missing"].command)
+
     def test_declined_consent_executes_nothing(self):
         calls = []
         result = muse_rex.apply_setup_plan(

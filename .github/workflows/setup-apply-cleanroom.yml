@@ -1,0 +1,129 @@
+# Clean-room verification for `muse-rex setup --apply`.
+#
+# Runs the real apply flow on a fresh windows-latest runner -- the
+# closest thing to a stranger's unconfigured Windows PC -- and asserts
+# the SSH stack actually flips to PASS, then proves idempotency with a
+# second apply that must plan zero core actions.
+#
+# Hard gate: openssh server, firewall, authorized_keys.
+# Non-blocking: Tailscale sign-in and Rex session creation are manual
+# steps by design and cannot complete in CI; their state is logged
+# for diagnosis but does not fail this workflow.
+name: setup-apply-cleanroom
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - muse_rex.py
+      - .github/workflows/setup-apply-cleanroom.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-apply-cleanroom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cleanroom:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install muse-rex-bridge
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          muse-rex --version
+
+      # The runner image ships sshd/firewall preconfigured, so break
+      # them deliberately: apply must repair a stopped, manual-start
+      # sshd, a disabled firewall rule, and a missing authorized_keys,
+      # not just inherit a working stack.
+      - name: Sabotage SSH stack to simulate an unconfigured PC
+        shell: pwsh
+        run: |
+          Stop-Service sshd -Force -ErrorAction SilentlyContinue
+          Set-Service sshd -StartupType Manual -ErrorAction SilentlyContinue
+          Disable-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyContinue
+          Remove-Item C:\ProgramData\ssh\administrators_authorized_keys -Force -ErrorAction SilentlyContinue
+          Write-Host "sabotaged: sshd stopped/manual, firewall rule disabled, authorized_keys removed"
+
+      - name: Check before apply (expected to fail on a clean machine)
+        shell: pwsh
+        run: |
+          muse-rex setup --check 2>&1 | Tee-Object -FilePath check-before.log
+          Write-Host "check exit code: $LASTEXITCODE (non-zero expected here)"
+          exit 0
+
+      - name: Generate throwaway SSH key
+        shell: pwsh
+        run: |
+          ssh-keygen -t ed25519 -f "$env:TEMP\throwaway" -N ""
+          $key = (Get-Content "$env:TEMP\throwaway.pub" -Raw).Trim()
+          "PUBLIC_KEY=$key" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "throwaway public key generated (private key stays in TEMP, never uploaded)"
+
+      - name: Apply setup fixes
+        shell: pwsh
+        run: |
+          muse-rex setup --apply --yes --public-key "$env:PUBLIC_KEY" 2>&1 |
+            Tee-Object -FilePath apply-first.log
+          Write-Host "apply exit code: $LASTEXITCODE (manual steps may keep it non-zero)"
+          exit 0
+
+      - name: Check after apply and assert SSH stack passes
+        shell: pwsh
+        run: |
+          muse-rex setup --check 2>&1 | Tee-Object -FilePath check-after.log
+          $check = Get-Content check-after.log -Raw
+          $required = @(
+            "[PASS] openssh server",
+            "[PASS] firewall",
+            "[PASS] authorized_keys"
+          )
+          $missing = $required | Where-Object { $check -notmatch [regex]::Escape($_) }
+          if ($missing) {
+            Write-Host "::error::SSH stack did not reach PASS: $($missing -join ', ')"
+            exit 1
+          }
+          Write-Host "SSH stack PASS: sshd, firewall, authorized_keys"
+          exit 0
+
+      - name: Second apply must be idempotent for core actions
+        shell: pwsh
+        run: |
+          muse-rex setup --apply --yes --public-key "$env:PUBLIC_KEY" 2>&1 |
+            Tee-Object -FilePath apply-second.log
+          $second = Get-Content apply-second.log -Raw
+          $core = @(
+            "Install and start the OpenSSH server",
+            "Allow inbound SSH through Windows Firewall",
+            "Install your assistant's public key"
+          )
+          $repeated = $core | Where-Object { $second -match [regex]::Escape($_) }
+          if ($repeated) {
+            Write-Host "::error::second apply repeated core actions: $($repeated -join ', ')"
+            exit 1
+          }
+          Write-Host "idempotent: no core actions repeated"
+          exit 0
+
+      - name: Upload clean-room logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-apply-cleanroom-logs
+          path: |
+            check-before.log
+            apply-first.log
+            check-after.log
+            apply-second.log
+          if-no-files-found: ignore
