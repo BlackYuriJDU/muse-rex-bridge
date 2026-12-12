@@ -162,6 +162,14 @@ class MockRunner:
         if cmd == "ls":
             return RunResult(0, json.dumps(MOCK_SESSIONS), "")
         if cmd == "capture":
+            if "-s" in tail:
+                session = tail[tail.index("-s") + 1]
+                labels = {s["label"] for s in MOCK_SESSIONS["sessions"]}
+                ids = {s["session_id"] for s in MOCK_SESSIONS["sessions"]}
+                if session in labels or session in ids:
+                    return RunResult(
+                        0, next(iter(MOCK_SCREENS.values())), "")
+                return RunResult(2, "", f'session "{session}" not found')
             block = tail[tail.index("-b") + 1] if "-b" in tail else ""
             return RunResult(0, MOCK_SCREENS.get(block, _DEFAULT_MOCK_SCREEN), "")
         if cmd == "send":
@@ -364,11 +372,24 @@ class RexClient:
             raise RexError("unexpected `rex ls --json` shape: missing 'sessions' list")
         return sessions
 
-    def capture(self, block: str) -> str:
-        """Return the current screen text of a terminal block."""
-        if not block.strip():
-            raise RexError("capture needs a block id or label")
-        return self._run("capture", "-b", block).stdout
+    def capture(self, target: str) -> str:
+        """Return the current screen text for a session or terminal block.
+
+        ``sessions`` lists session labels/ids, so capture accepts those
+        directly (resolved via ``rex capture -s``); anything else is
+        treated as a block id/label (``rex capture -b``). Verified live
+        against Rex 1.0.1: ``-b <session-label>`` fails with
+        "block target not found", while ``-s <session-label>`` prints
+        the session's focused terminal.
+        """
+        if not target.strip():
+            raise RexError("capture needs a session/block id or label")
+        if target.startswith("block:"):
+            return self._run("capture", "-b", target).stdout
+        for session in self.sessions():
+            if target in (session.get("label"), session.get("session_id")):
+                return self._run("capture", "-s", target).stdout
+        return self._run("capture", "-b", target).stdout
 
     def send(self, session: str, text: str, window: Optional[int] = None,
              *, approved: bool = False) -> None:
@@ -472,8 +493,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="check rex binary + server reachability/version")
     sub.add_parser("sessions", help="list Rex sessions")
 
-    p_capture = sub.add_parser("capture", help="print a terminal block's screen")
-    p_capture.add_argument("block", help="block id (block:<uuid>) or label")
+    p_capture = sub.add_parser("capture", help="print a session or terminal block's screen")
+    p_capture.add_argument("block", help="session label/id (from `sessions`) or block id/label")
 
     p_send = sub.add_parser(
         "send", help="type text into a session (requires --yes approval)")

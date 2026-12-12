@@ -180,6 +180,17 @@ class MockModeTest(unittest.TestCase):
             "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         self.assertIn("passed", screen)
 
+    def test_mock_capture_by_session_label(self):
+        # `sessions` lists labels, so capture must accept them directly
+        # (regression: live Rex rejects `-b <session-label>`).
+        screen = self.client.capture("pandas-fix")
+        self.assertIn("passed", screen)
+
+    def test_mock_capture_by_session_id(self):
+        screen = self.client.capture(
+            "session:11111111-1111-4111-8111-111111111111")
+        self.assertIn("passed", screen)
+
     def test_mock_send_still_guarded(self):
         with self.assertRaises(ApprovalRequired):
             self.client.send("pandas-fix", "hello")
