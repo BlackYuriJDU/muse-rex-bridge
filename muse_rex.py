@@ -237,7 +237,7 @@ class MockRunner:
                 return RunResult(2, "", f'session "{session}" not found')
             block = tail[tail.index("-b") + 1] if "-b" in tail else ""
             return RunResult(0, MOCK_SCREENS.get(block, _DEFAULT_MOCK_SCREEN), "")
-        if cmd == "send":
+        if cmd in ("send", "send-key"):
             return RunResult(0, "", "")
         if cmd == "api" and tail[:1] == ["call"]:
             return self._api(tail[1:])
@@ -514,15 +514,22 @@ class RexClient:
             raise RexError(f"session not found: {session!r} (see `sessions`)")
         session = resolved["session_id"]
         # `rex send` types TEXT exactly, with no newline added (verified
-        # against Rex 1.0.1, 2026-12-12): without one, a command sits
-        # unexecuted at the prompt. Append a newline unless present.
-        if not text.endswith("\n"):
-            text += "\n"
+        # against Rex 1.0.1, 2026-12-12). Appending "\n" executes on
+        # Unix shells but PowerShell/PSReadLine treats a bare LF as a
+        # line-continuation (">>" prompt, command never runs — found
+        # live on Windows 2026-12-12). Correct primitive on every
+        # platform: send text without trailing newline, then press
+        # Enter via `rex send-key enter`.
         args = ["send", "-s", session]
         if window is not None:
             args += ["-w", str(window)]
-        args.append(text)
+        args.append(text.rstrip("\n"))
         self._run(*args)
+        key_args = ["send-key", "-s", session]
+        if window is not None:
+            key_args += ["-w", str(window)]
+        key_args.append("enter")
+        self._run(*key_args)
 
     def api(self, method: str, json_args: Optional[str] = None,
             session: Optional[str] = None, *, approved: bool = False):

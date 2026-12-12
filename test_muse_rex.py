@@ -110,19 +110,25 @@ class SendGuardTest(unittest.TestCase):
         self.assertEqual(runner.calls, [])  # nothing was executed
 
     def test_send_with_approval_builds_command(self):
-        runner = FakeRunner(LS_OK, RunResult(0, "", ""))
+        # Text without trailing newline, then send-key enter: a bare
+        # LF is a PSReadLine continuation on Windows, never executes.
+        runner = FakeRunner(LS_OK, RunResult(0, "", ""), RunResult(0, "", ""))
         client = RexClient(runner=runner)
         client.send("pandas-fix", "run the tests", window=2, approved=True)
         self.assertEqual(
+            runner.calls[-2],
+            ["rex", "send", "-s", "session:abc", "-w", "2", "run the tests"],
+        )
+        self.assertEqual(
             runner.calls[-1],
-            ["rex", "send", "-s", "session:abc", "-w", "2", "run the tests\n"],
+            ["rex", "send-key", "-s", "session:abc", "-w", "2", "enter"],
         )
 
-    def test_send_does_not_double_newline(self):
-        runner = FakeRunner(LS_OK, RunResult(0, "", ""))
+    def test_send_strips_trailing_newline(self):
+        runner = FakeRunner(LS_OK, RunResult(0, "", ""), RunResult(0, "", ""))
         client = RexClient(runner=runner)
         client.send("pandas-fix", "run the tests\n", approved=True)
-        self.assertEqual(runner.calls[-1][-1], "run the tests\n")
+        self.assertEqual(runner.calls[-2][-1], "run the tests")
 
     def test_cli_send_without_yes_exits_2(self):
         err = io.StringIO()
