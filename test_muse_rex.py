@@ -382,15 +382,14 @@ class SetupPlanTest(unittest.TestCase):
         self.assertTrue(plan[0].manual)
         self.assertEqual(plan[0].description, "poke it")
 
-    def test_cli_apply_requires_dry_run(self):
+    def test_cli_setup_flag_guards(self):
         err = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(err):
-            self.assertEqual(muse_rex.main(["setup", "--apply"]), 2)
             self.assertEqual(muse_rex.main(["setup", "--dry-run"]), 2)
             self.assertEqual(
                 muse_rex.main(["setup", "--check", "--apply",
                                "--dry-run"]), 2)
-        self.assertIn("not implemented yet", err.getvalue())
+        self.assertIn("mutually exclusive", err.getvalue())
 
     def test_cli_mock_dry_run(self):
         out = io.StringIO()
@@ -398,6 +397,109 @@ class SetupPlanTest(unittest.TestCase):
             self.assertEqual(
                 muse_rex.main(["--mock", "setup", "--apply", "--dry-run"]), 0)
         self.assertIn("no actions needed", out.getvalue())
+
+
+class SetupApplyTest(unittest.TestCase):
+    def _plan(self, public_key=None):
+        facts = {"sshd_status": "missing", "sshd_start": "missing",
+                 "firewall": "missing", "admin_key_bytes": -1,
+                 "user_key_bytes": -1}
+        def runner(argv):
+            argv = list(argv)
+            if argv[1:] == ["ip", "-4"]:
+                return RunResult(0, "100.64.0.1\n", "")
+            if "-Command" in argv:
+                return RunResult(0, json.dumps(facts), "")
+            raise AssertionError(f"unexpected command: {argv}")
+        checks = muse_rex.run_setup_checks(
+            runner, which=lambda name: f"C:\\bin\\{name}.exe",
+            exists=lambda path: True, platform_name="win32",
+            doctor={"ok": True, "version": "1.0.1"}, session_count=1)
+        return muse_rex.build_setup_plan(checks, public_key=public_key)
+
+    def test_public_key_validation(self):
+        key = muse_rex.validate_public_key(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial123= "
+            "assistant@host")
+        self.assertEqual(
+            key, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial123=")
+        for bad in ("-----BEGIN OPENSSH PRIVATE KEY-----",
+                    "ssh-ed25519 AAAA'; rm -rf /; '",
+                    "ssh-ed25519", ""):
+            with self.assertRaises(ValueError):
+                muse_rex.validate_public_key(bad)
+
+    def test_public_key_makes_key_step_executable(self):
+        plan = self._plan(public_key="ssh-ed25519 AAAABBBBCCCC")
+        key_action = [a for a in plan
+                      if a.code == "authorized_keys_missing"][0]
+        self.assertFalse(key_action.manual)
+        self.assertTrue(key_action.needs_admin)
+        self.assertIn("'ssh-ed25519 AAAABBBBCCCC'", key_action.command)
+        self.assertNotIn("<public key line>", key_action.command)
+
+    def test_declined_consent_executes_nothing(self):
+        calls = []
+        result = muse_rex.apply_setup_plan(
+            self._plan(), lambda argv: calls.append(argv),
+            input_fn=lambda prompt: "n", print_fn=lambda msg: None,
+            elevated=True)
+        self.assertTrue(result["declined"])
+        self.assertEqual(calls, [])
+
+    def test_apply_executes_and_skips_manual(self):
+        calls = []
+        def runner(argv):
+            calls.append(list(argv))
+            return RunResult(0, "", "")
+        result = muse_rex.apply_setup_plan(
+            self._plan(public_key="ssh-ed25519 AAAABBBBCCCC"), runner,
+            assume_yes=True, print_fn=lambda msg: None, elevated=True)
+        self.assertEqual(result["executed"],
+                         ["sshd_missing", "firewall_missing",
+                          "authorized_keys_missing"])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(c[1:] and c[-2] == "-Command" for c in calls))
+
+    def test_failure_stops_remaining_actions(self):
+        calls = []
+        def runner(argv):
+            calls.append(list(argv))
+            return RunResult(1, "", "boom")
+        result = muse_rex.apply_setup_plan(
+            self._plan(), runner, assume_yes=True,
+            print_fn=lambda msg: None, elevated=True)
+        self.assertEqual(result["failed"], "sshd_missing")
+        self.assertEqual(len(calls), 1)
+
+    def test_admin_without_elevation_relaunches(self):
+        relaunched = []
+        calls = []
+        result = muse_rex.apply_setup_plan(
+            self._plan(), lambda argv: calls.append(argv),
+            assume_yes=True, print_fn=lambda msg: None, elevated=False,
+            relaunch=lambda: relaunched.append(True))
+        self.assertTrue(result["relaunched"])
+        self.assertEqual(relaunched, [True])
+        self.assertEqual(calls, [])
+
+    def test_elevation_command_uses_runas(self):
+        command = muse_rex.elevation_command(
+            ["muse-rex", "setup", "--apply", "--yes"])
+        self.assertIn("Start-Process powershell -Verb RunAs", command)
+        self.assertIn("--apply", command)
+
+    def test_cli_mock_apply_and_json_guard(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                muse_rex.main(["--mock", "setup", "--apply", "--yes"]), 0)
+            self.assertEqual(
+                muse_rex.main(["--json", "--mock", "setup", "--apply"]), 2)
+            self.assertEqual(
+                muse_rex.main(["--mock", "setup", "--apply", "--yes",
+                               "--public-key", "not a key"]), 2)
+        self.assertIn("nothing to apply", out.getvalue())
 
 
 class TmuxBackendTest(unittest.TestCase):
