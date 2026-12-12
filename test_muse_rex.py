@@ -249,6 +249,27 @@ class SetupGuideTest(unittest.TestCase):
         self.assertNotIn("password login for this, and never", guide.replace("do NOT enable password login",""))
 
 
+class TmuxBackendTest(unittest.TestCase):
+    def test_tmux_send_guarded_and_literal(self):
+        calls=[]
+        def runner(argv):
+            calls.append(list(argv))
+            if "list-sessions" in argv:
+                return RunResult(0, "work\n", "")
+            return RunResult(0, "", "")
+        client = muse_rex.TmuxClient(runner=runner)
+        with self.assertRaises(ApprovalRequired):
+            client.send("work", "ls")
+        client.send("work", "echo hi", approved=True)
+        self.assertIn(["tmux", "send-keys", "-t", "work", "-l", "echo hi"], calls)
+        self.assertIn(["tmux", "send-keys", "-t", "work", "Enter"], calls)
+
+    def test_tmux_unknown_session_refused(self):
+        client = muse_rex.TmuxClient(runner=lambda a: RunResult(0, "work\n", ""))
+        with self.assertRaises(RexError):
+            client.capture("nope")
+
+
 class MockModeTest(unittest.TestCase):
     def setUp(self):
         self.client = RexClient(runner=MockRunner(), mock=True)

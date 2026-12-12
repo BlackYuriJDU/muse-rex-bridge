@@ -50,6 +50,22 @@ Rex server for sessions, no port forwarding, no passwords:
 muse-rex setup --host my-pc --user me
 ```
 
+## Backends: Rex and tmux
+
+One guarded interface, multiple multiplexers:
+
+```bash
+muse-rex doctor                    # Rex (default)
+muse-rex --backend tmux sessions   # tmux (servers / SSH / WSL)
+muse-rex --backend tmux capture work
+muse-rex --backend tmux send work "run the tests" --yes
+```
+
+Same safety rules on every backend: approval-gated send, exact target
+verification, control-character refusal, capped/sanitized capture.
+PowerShell runs *inside* a Rex/tmux pane (see `muse-rex setup`);
+Windows Terminal has no capture/send API, so it is not a backend.
+
 ## Live verification
 
 Verified on **2026-12-12** against the official **Rex 1.0.1** server
