@@ -28,6 +28,17 @@ The loop an assistant runs: `doctor` (is Rex reachable?) → `sessions`
 (type, only with explicit human approval). No Rex handy?
 `python3 muse_rex.py --mock sessions` demos the same flow with canned data.
 
+## Install
+
+```bash
+pip install git+https://github.com/cmaguire001/muse-rex-bridge
+muse-rex --mock sessions   # demo, no Rex needed
+muse-rex doctor            # check your Rex server
+```
+
+Or run from a clone with no install: `python3 muse_rex.py ...`
+(standard library only, Python 3.9+).
+
 ## Live verification
 
 Verified on **2026-12-12** against the official **Rex 1.0.1** server
