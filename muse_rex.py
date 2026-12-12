@@ -45,7 +45,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -1014,15 +1014,17 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
         "https://www.superlogical.com/rex/docs/installation, then "
         "run `rex server start`",
         manual=True),
+    # Server start and session creation are CLI-automatable (macOS
+    # live-Rex CI proved `rex server start` + `rex new <label>` on
+    # 2026-12-12), so they are executable plan actions, not manual.
     "rex_unreachable": SetupAction(
         "rex_unreachable",
-        "Start the Rex server, then re-run `muse-rex doctor`",
-        "rex server start",
-        manual=True),
+        "Start the Rex server",
+        "rex server start"),
     "no_sessions": SetupAction(
         "no_sessions",
-        "Create a session in Rex, then re-run `muse-rex setup --check`",
-        manual=True),
+        "Create a Rex session named 'muse'",
+        "rex new muse"),
 }
 
 
@@ -1153,6 +1155,7 @@ def apply_setup_plan(
     elevated: bool = True,
     relaunch: Optional[Callable[[], None]] = None,
     powershell: str = "powershell",
+    show_manual: bool = True,
 ) -> dict:
     """Execute the non-manual plan actions after one consent prompt.
 
@@ -1167,7 +1170,7 @@ def apply_setup_plan(
     result: dict = {"executed": [], "skipped_manual": [a.code for a in manual],
                     "failed": None, "declined": False,
                     "relaunched": False, "needs_elevation": False}
-    if manual:
+    if manual and show_manual:
         print_fn("  manual steps (yours to do):")
         for action in manual:
             print_fn(f"    - {action.description}")
@@ -1404,6 +1407,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                     for c in checks) else 0
                 if not args.json:
                     print(format_setup_plan(checks, plan, dry_run=False))
+                # Two passes max: starting the Rex server can reveal
+                # a no-sessions state that was unknowable at first
+                # plan time (session count was SKIP). The second
+                # pass re-plans from fresh checks and prompts again
+                # unless --yes, so consent always covers the exact
+                # actions shown.
 
                 def relaunch() -> None:
                     argv0 = sys.argv[0]
@@ -1419,20 +1428,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 action_runner: Runner = (
                     runner if args.mock else
                     lambda argv: subprocess_runner(argv, timeout=900))
-                result = apply_setup_plan(
-                    plan, action_runner, assume_yes=args.yes,
-                    print_fn=(lambda _msg: None) if args.json else print,
-                    elevated=True if args.mock else is_elevated(),
-                    relaunch=None if args.mock else relaunch,
-                    powershell=shutil.which("powershell") or "powershell")
-                if result["executed"]:
-                    checks = gather_checks()
+                results = []
+                for pass_number in (1, 2):
+                    if pass_number == 2:
+                        plan = build_setup_plan(
+                            checks, public_key=public_key)
+                        if not any(not a.manual for a in plan):
+                            break
+                        if not args.json:
+                            print(format_setup_plan(
+                                checks, plan, dry_run=False))
+
+                    result = apply_setup_plan(
+                        plan, action_runner, assume_yes=args.yes,
+                        print_fn=(lambda _msg: None) if args.json else print,
+                        elevated=True if args.mock else is_elevated(),
+                        relaunch=None if args.mock else relaunch,
+                        powershell=shutil.which("powershell") or "powershell",
+                        show_manual=(pass_number == 1))
+                    results.append(result)
+                    if result["executed"]:
+                        checks = gather_checks()
+                    if (result["failed"] or result["declined"]
+                            or result["relaunched"]
+                            or result["needs_elevation"]
+                            or not result["executed"]):
+                        break
+                result = results[-1]
                 if args.json:
                     print(json.dumps(
                         {"dry_run": False, "result": result,
+                         "results": results,
                          "checks": [asdict(c) for c in checks],
                          "actions": [asdict(a) for a in plan]}, indent=2))
-                elif result["executed"]:
+                elif any(r["executed"] for r in results):
                     print(format_setup_checks(checks))
                 if result["failed"] or result["needs_elevation"]:
                     return 1
