@@ -55,6 +55,10 @@ read-only diagnostic of the whole stack — Tailscale, OpenSSH server,
 firewall rule, `authorized_keys` placement, PATH, Rex server, and
 sessions — printing PASS/WARN/FAIL with a specific fix for anything
 that fails. It never prints key contents or your tailnet address.
+`muse-rex setup --apply --dry-run` goes one step further: it prints
+the exact, ordered fix plan for anything failing — tagged where a
+step needs an elevated PowerShell or you personally — without
+changing anything.
 
 ## Backends: Rex and tmux
 
@@ -176,7 +180,7 @@ backend of a future Muse custom connector/skill.
 | `capture <target>` | Prints a session's (label/id from `sessions`) or terminal block's current screen. |
 | `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
 | `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
-| `setup [--check]` | Prints the Windows PC onboarding guide; with `--check`, runs the read-only PASS/WARN/FAIL setup diagnostic instead (exit 1 on any FAIL). |
+| `setup [--check] [--apply --dry-run]` | Prints the Windows PC onboarding guide; `--check` runs the read-only PASS/WARN/FAIL diagnostic (exit 1 on any FAIL), and `--apply --dry-run` prints the exact fix plan for anything failing without changing anything. |
 
 Global options: `--rex-bin` / `REX_BIN`, `--server` / `REX_SERVER`,
 `--mock` / `MUSE_REX_MOCK=1`, `--json`.

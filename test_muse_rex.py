@@ -322,6 +322,84 @@ class SetupCheckTest(unittest.TestCase):
         self.assertIn("[PASS] rex server", out.getvalue())
 
 
+class SetupPlanTest(unittest.TestCase):
+    def _checks(self, facts, doctor, session_count):
+        def runner(argv):
+            argv = list(argv)
+            if argv[1:] == ["ip", "-4"]:
+                return RunResult(0, "100.64.0.1\n", "")
+            if "-Command" in argv:
+                return RunResult(0, json.dumps(facts), "")
+            raise AssertionError(f"unexpected command: {argv}")
+        return muse_rex.run_setup_checks(
+            runner,
+            which=lambda name: f"C:\\bin\\{name}.exe",
+            exists=lambda path: True,
+            platform_name="win32",
+            doctor=doctor, session_count=session_count)
+
+    def test_plan_covers_failures_with_admin_and_manual_tags(self):
+        facts = {"sshd_status": "missing", "sshd_start": "missing",
+                 "firewall": "missing", "admin_key_bytes": -1,
+                 "user_key_bytes": -1}
+        checks = self._checks(
+            facts, {"ok": False, "binary_found": True,
+                    "error": "server unreachable"}, 0)
+        plan = muse_rex.build_setup_plan(checks)
+        codes = [a.code for a in plan]
+        self.assertEqual(codes, ["sshd_missing", "firewall_missing",
+                                 "authorized_keys_missing",
+                                 "rex_unreachable", "no_sessions"])
+        by_code = {a.code: a for a in plan}
+        self.assertTrue(by_code["sshd_missing"].needs_admin)
+        self.assertIn("Add-WindowsCapability",
+                      by_code["sshd_missing"].command)
+        self.assertTrue(by_code["authorized_keys_missing"].manual)
+        self.assertIn("<public key line>",
+                      by_code["authorized_keys_missing"].command)
+        text = muse_rex.format_setup_plan(checks, plan)
+        self.assertIn("dry-run", text)
+        self.assertIn("[admin]", text)
+        self.assertIn("[manual]", text)
+        self.assertIn("nothing was changed", text)
+
+    def test_healthy_pc_needs_no_actions(self):
+        facts = {"sshd_status": "Running", "sshd_start": "Automatic",
+                 "firewall": "True", "admin_key_bytes": 98,
+                 "user_key_bytes": -1}
+        checks = self._checks(
+            facts, {"ok": True, "version": "1.0.1"}, 1)
+        plan = muse_rex.build_setup_plan(checks)
+        self.assertEqual(plan, [])
+        self.assertIn("no actions needed",
+                      muse_rex.format_setup_plan(checks, plan))
+
+    def test_unknown_code_still_plans_a_manual_action(self):
+        check = muse_rex.SetupCheck(
+            "mystery", "FAIL", "something broke", "poke it", code="mystery")
+        plan = muse_rex.build_setup_plan([check])
+        self.assertEqual(len(plan), 1)
+        self.assertTrue(plan[0].manual)
+        self.assertEqual(plan[0].description, "poke it")
+
+    def test_cli_apply_requires_dry_run(self):
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(muse_rex.main(["setup", "--apply"]), 2)
+            self.assertEqual(muse_rex.main(["setup", "--dry-run"]), 2)
+            self.assertEqual(
+                muse_rex.main(["setup", "--check", "--apply",
+                               "--dry-run"]), 2)
+        self.assertIn("not implemented yet", err.getvalue())
+
+    def test_cli_mock_dry_run(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                muse_rex.main(["--mock", "setup", "--apply", "--dry-run"]), 0)
+        self.assertIn("no actions needed", out.getvalue())
+
+
 class TmuxBackendTest(unittest.TestCase):
     def test_tmux_send_guarded_and_literal(self):
         calls=[]
