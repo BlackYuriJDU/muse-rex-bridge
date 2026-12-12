@@ -45,7 +45,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -1006,12 +1006,16 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
 }
 
 
-def build_setup_plan(checks: Sequence[SetupCheck]) -> list[SetupAction]:
+def build_setup_plan(
+    checks: Sequence[SetupCheck], public_key: Optional[str] = None
+) -> list[SetupAction]:
     """Plan fixes for every FAIL/WARN check, in checklist order.
 
     PASS and SKIP checks need no action. An unrecognised code still
     produces a manual action carrying the check's fix text, so a new
-    diagnostic can never silently drop out of the plan.
+    diagnostic can never silently drop out of the plan. When a
+    validated *public_key* is supplied, installing it stops being a
+    manual step and becomes an executable admin action.
     """
     plan: list[SetupAction] = []
     for check in checks:
@@ -1023,16 +1027,30 @@ def build_setup_plan(checks: Sequence[SetupCheck]) -> list[SetupAction]:
                 check.code or check.name,
                 check.fix or f"resolve: {check.name} - {check.detail}",
                 manual=True)
+        if action.code == "authorized_keys_missing" and public_key:
+            action = SetupAction(
+                action.code,
+                "Install your assistant's public key in "
+                "administrators_authorized_keys",
+                "Add-Content "
+                "C:\\ProgramData\\ssh\\administrators_authorized_keys "
+                f"'{public_key}'; "
+                "icacls C:\\ProgramData\\ssh\\administrators_authorized_keys "
+                '/inheritance:r /grant "Administrators:F" '
+                '/grant "SYSTEM:F"; Restart-Service sshd',
+                needs_admin=True, manual=False)
         plan.append(action)
     return plan
 
 
 def format_setup_plan(
-    checks: Sequence[SetupCheck], plan: Sequence[SetupAction]
+    checks: Sequence[SetupCheck], plan: Sequence[SetupAction],
+    dry_run: bool = True,
 ) -> str:
-    """Human-readable dry-run plan. Executes nothing."""
+    """Human-readable fix plan. Executes nothing."""
     lines = ["muse-rex setup --apply --dry-run "
-             "(plan only; nothing was changed)"]
+             "(plan only; nothing was changed)" if dry_run
+             else "muse-rex setup --apply"]
     lines.append(format_setup_checks(checks))
     lines.append("")
     if not plan:
@@ -1051,10 +1069,124 @@ def format_setup_plan(
         lines.append(f"  {index}. {action.description}{tags}")
         if action.command:
             lines.append(f"       {action.command}")
-    lines.append("  next: `setup --apply` itself is not implemented yet; "
-                 "run these steps manually (elevated where marked), "
-                 "then re-run `muse-rex setup --check`.")
+    if dry_run:
+        lines.append("  next: run `muse-rex setup --apply` to execute "
+                     "the non-manual steps after one consent prompt "
+                     "(add --public-key '<key>' to include key "
+                     "installation).")
     return "\n".join(lines)
+
+
+_PUBLIC_KEY_RE = re.compile(
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|"
+    r"ecdsa-sha2-nistp521) ([A-Za-z0-9+/]+={0,3})( .*)?$")
+
+
+def validate_public_key(key: str) -> str:
+    """Normalise an SSH *public* key line to ``type base64``.
+
+    The comment is dropped and the charset is strictly validated, so
+    the result is safe to embed in the planned PowerShell command.
+    Anything else -- including a private key -- is refused.
+    """
+    match = _PUBLIC_KEY_RE.match(key.strip())
+    if not match:
+        raise ValueError(
+            "not a recognised SSH public key line "
+            "(expected e.g. 'ssh-ed25519 AAAA...'); never paste a "
+            "private key")
+    return f"{match.group(1)} {match.group(2)}"
+
+
+def is_elevated(platform_name: Optional[str] = None) -> bool:
+    """True if this process can run admin actions (Windows UAC)."""
+    platform_name = sys.platform if platform_name is None else platform_name
+    if not platform_name.startswith("win"):
+        return True  # host admin actions only exist on Windows
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def elevation_command(program_args: Sequence[str]) -> str:
+    """PowerShell command relaunching this CLI elevated (one UAC click)."""
+    inner = " ".join(
+        _ps_quote(arg) if any(c in arg for c in " '\"") else arg
+        for arg in program_args)
+    return (f"Start-Process powershell -Verb RunAs -ArgumentList "
+            f"'-NoProfile','-Command',{_ps_quote(inner)}")
+
+
+def apply_setup_plan(
+    plan: Sequence[SetupAction],
+    runner: Runner,
+    *,
+    assume_yes: bool = False,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    elevated: bool = True,
+    relaunch: Optional[Callable[[], None]] = None,
+    powershell: str = "powershell",
+) -> dict:
+    """Execute the non-manual plan actions after one consent prompt.
+
+    Manual steps are printed, never executed. If admin actions were
+    approved but this terminal is not elevated, nothing runs: either
+    *relaunch* restarts the CLI elevated (one UAC click) or the user
+    is told to rerun elevated -- never a partial apply. Execution
+    stops at the first failure.
+    """
+    executable = [a for a in plan if not a.manual]
+    manual = [a for a in plan if a.manual]
+    result: dict = {"executed": [], "skipped_manual": [a.code for a in manual],
+                    "failed": None, "declined": False,
+                    "relaunched": False, "needs_elevation": False}
+    if manual:
+        print_fn("  manual steps (yours to do):")
+        for action in manual:
+            print_fn(f"    - {action.description}")
+    if not executable:
+        print_fn("  nothing to apply automatically.")
+        return result
+    if not assume_yes:
+        answer = input_fn(
+            f"Apply {len(executable)} action(s) listed above? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print_fn("  declined; nothing was changed.")
+            result["declined"] = True
+            return result
+    if any(a.needs_admin for a in executable) and not elevated:
+        if relaunch is not None:
+            print_fn("  admin actions need elevation; approve the "
+                     "Windows UAC prompt to continue in an elevated "
+                     "window...")
+            relaunch()
+            result["relaunched"] = True
+        else:
+            print_fn("  admin actions need an elevated PowerShell; "
+                     "nothing was changed. Rerun there.")
+            result["needs_elevation"] = True
+        return result
+    for action in executable:
+        print_fn(f"  applying: {action.description}")
+        outcome = runner([powershell, "-NoProfile", "-Command",
+                          action.command])
+        if outcome.returncode != 0:
+            detail = (outcome.stderr or outcome.stdout or "").strip()
+            print_fn(f"  FAILED: {action.code}"
+                     + (f" - {detail.splitlines()[-1]}" if detail else ""))
+            print_fn("  stopped; remaining actions were not run.")
+            result["failed"] = action.code
+            return result
+        result["executed"].append(action.code)
+    print_fn(f"  applied {len(result['executed'])} action(s).")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1140,11 +1272,18 @@ def build_parser() -> argparse.ArgumentParser:
                          help="diagnose this PC's setup (read-only) "
                               "instead of printing the guide")
     p_setup.add_argument("--apply", action="store_true",
-                         help="plan/apply setup fixes (currently "
-                              "requires --dry-run; changes nothing)")
+                         help="execute the setup fix plan after one "
+                              "consent prompt (manual steps are only "
+                              "printed, never executed)")
     p_setup.add_argument("--dry-run", action="store_true",
                          help="with --apply: print the exact fix plan "
                               "without changing anything")
+    p_setup.add_argument("--yes", action="store_true",
+                         help="with --apply: skip the consent prompt "
+                              "(interlock, not proof of approval)")
+    p_setup.add_argument("--public-key", default=None,
+                         help="assistant SSH public key line to install "
+                              "in authorized_keys during --apply")
 
     return parser
 
@@ -1203,33 +1342,79 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("error: --dry-run only makes sense with --apply",
                       file=sys.stderr)
                 return 2
-            if args.apply and not args.dry_run:
-                print("error: `setup --apply` is not implemented yet; "
-                      "run `muse-rex setup --apply --dry-run` to preview "
-                      "the exact fix plan (nothing is changed)",
+            if args.json and args.apply and not args.dry_run \
+                    and not args.yes:
+                print("error: --json with --apply needs --yes "
+                      "(no consent prompt in JSON mode)",
                       file=sys.stderr)
                 return 2
+            public_key = None
+            if args.public_key:
+                try:
+                    public_key = validate_public_key(args.public_key)
+                except ValueError as exc:
+                    print(f"error: --public-key: {exc}", file=sys.stderr)
+                    return 2
             if not args.check and not args.apply:
                 print(windows_setup_guide(args.host, args.user))
                 return 0
-            doctor = client.doctor()
-            try:
-                session_count: Optional[int] = len(client.sessions())
-            except RexError:
-                session_count = None
-            checks = run_setup_checks(
-                runner, doctor=doctor, session_count=session_count,
-                mock=args.mock)
-            if args.apply:  # --dry-run guaranteed by the guards above
-                plan = build_setup_plan(checks)
+            def gather_checks() -> list[SetupCheck]:
+                doctor = client.doctor()
+                try:
+                    count: Optional[int] = len(client.sessions())
+                except RexError:
+                    count = None
+                return run_setup_checks(
+                    runner, doctor=doctor, session_count=count,
+                    mock=args.mock)
+
+            checks = gather_checks()
+            if args.apply:
+                plan = build_setup_plan(checks, public_key=public_key)
+                if args.dry_run:
+                    if args.json:
+                        print(json.dumps(
+                            {"dry_run": True,
+                             "checks": [asdict(c) for c in checks],
+                             "actions": [asdict(a) for a in plan]},
+                            indent=2))
+                    else:
+                        print(format_setup_plan(checks, plan))
+                    return 1 if any(c.status == "FAIL"
+                                    for c in checks) else 0
+                if not args.json:
+                    print(format_setup_plan(checks, plan, dry_run=False))
+
+                def relaunch() -> None:
+                    argv0 = sys.argv[0]
+                    program = ([sys.executable, os.path.abspath(argv0)]
+                               if argv0.endswith(".py") else [argv0])
+                    program += sys.argv[1:]
+                    if "--yes" not in program:
+                        program.append("--yes")
+                    runner([shutil.which("powershell") or "powershell",
+                            "-NoProfile", "-Command",
+                            elevation_command(program)])
+
+                result = apply_setup_plan(
+                    plan, runner, assume_yes=args.yes,
+                    print_fn=(lambda _msg: None) if args.json else print,
+                    elevated=True if args.mock else is_elevated(),
+                    relaunch=None if args.mock else relaunch,
+                    powershell=shutil.which("powershell") or "powershell")
+                if result["executed"]:
+                    checks = gather_checks()
                 if args.json:
                     print(json.dumps(
-                        {"dry_run": True,
+                        {"dry_run": False, "result": result,
                          "checks": [asdict(c) for c in checks],
                          "actions": [asdict(a) for a in plan]}, indent=2))
-                else:
-                    print(format_setup_plan(checks, plan))
-                return 1 if any(c.status == "FAIL" for c in checks) else 0
+                elif result["executed"]:
+                    print(format_setup_checks(checks))
+                if result["failed"] or result["needs_elevation"]:
+                    return 1
+                return 1 if any(c.status == "FAIL"
+                                for c in checks) else 0
             if args.json:
                 print(json.dumps(
                     {"checks": [asdict(c) for c in checks]}, indent=2))
