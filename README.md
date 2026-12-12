@@ -143,8 +143,25 @@ no per-caller permission layer to fall back on. Therefore:
 - **Sending input requires explicit approval, every time.** `send` without
   `--yes` exits without running anything. The intended flow is: the
   assistant proposes the exact text, the human approves, then `--yes`.
+  Honest limit: `--yes` is an accident-prevention interlock, not proof of
+  human approval — whoever can run this CLI can add the flag. The real
+  boundary is who can reach the Rex server at all.
+- **The `api` passthrough cannot bypass that guard.** Only known read-only
+  methods (`server.version`, `session.view`, `session.list`) run freely;
+  mutating/unknown methods require `--yes` too.
+- **Targets are verified before typing.** `send` resolves the label to an
+  immutable session id first; unknown/duplicate labels, empty text,
+  flag-like text, terminal control characters, and (without
+  `--multiline`) multiline text are refused.
+- **Pane output is untrusted.** Capture is size-capped and ANSI/OSC
+  escapes are stripped before printing, so pane content cannot inject
+  terminal actions into your terminal. It can still contain secrets or
+  prompt-injection text aimed at an AI reader — treat it as data.
+- Server selectors are allowlisted (`ssh://`, `https://*.ts.net`, host
+  label); plain HTTP and other schemes are refused.
 - The bridge holds no credentials and stores nothing. SSH/Tailscale handle
-  authentication and encryption.
+  authentication and encryption (including your ssh-agent's ambient
+  authority, which this process inherits).
 
 ## Setup with a real Rex server
 
@@ -182,8 +199,8 @@ python3 -m unittest -v
 ```
 
 Stdlib `unittest` with a fake runner: session parsing, exit-code error
-mapping, the `send` approval guard, local JSON validation for `api`, the
-plain-HTTP refusal, and full mock-mode CLI runs. No Rex installation needed.
+mapping, the `send`/`api` approval guards, target/server validation,
+output sanitization, and full mock-mode CLI runs. No Rex installation needed.
 
 ## Roadmap
 

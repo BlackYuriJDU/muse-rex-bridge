@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -78,13 +79,18 @@ def subprocess_runner(argv: Sequence[str]) -> RunResult:
             list(argv),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
             timeout=30,
             check=False,
         )
     except FileNotFoundError:
-        return RunResult(127, "", f"executable not found: {argv[0]}")
+        return RunResult(127, "", "executable not found")
+    except OSError as exc:
+        return RunResult(126, "", f"could not execute rex binary: {exc.strerror or exc}")
     except subprocess.TimeoutExpired:
-        return RunResult(124, "", f"timed out after 30s: {' '.join(argv)}")
+        return RunResult(124, "", "timed out after 30s")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
 
@@ -109,6 +115,50 @@ class ApprovalRequired(RexError):
 def _is_anonymous_http(server: Optional[str]) -> bool:
     """True for plain-HTTP server addresses (never safe for Rex)."""
     return bool(server) and server.lower().startswith("http://")
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]*$")
+_METHOD_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+# API methods known read-only. Everything else is treated as mutating and
+# requires explicit approval: the api passthrough must not bypass the
+# send guard (a mutating method can type into / spawn terminals).
+READ_ONLY_METHODS = frozenset({"server.version", "session.view", "session.list"})
+MAX_SEND_BYTES = 32768
+MAX_CAPTURE_BYTES = 262144
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[@-Z\\-_]|\x1b.")
+
+
+def _validate_target(value: str, what: str) -> str:
+    """Reject flag-like / control-char targets (argument injection)."""
+    if not value or not value.strip():
+        raise RexError(f"{what} needs a session/block id or label")
+    if value.startswith("-") or _CONTROL_RE.search(value) or not _TARGET_RE.match(value):
+        raise RexError(f"invalid {what} target: {value!r}")
+    return value
+
+
+def _validate_server(server: Optional[str]) -> None:
+    if server is None:
+        return
+    if _is_anonymous_http(server):
+        raise RexError(
+            "refusing plain-HTTP Rex server address: Rex trusts callers "
+            "by connection, and anonymous HTTP would give full access "
+            "to anyone who can reach it. Use SSH (ssh://user@host) or "
+            "Tailscale (https://rex.<tailnet>.ts.net) instead.")
+    if _CONTROL_RE.search(server) or any(c.isspace() for c in server) or server.startswith("-"):
+        raise RexError(f"invalid server selector: {server!r}")
+    if "://" in server:
+        scheme, rest = server.split("://", 1)
+        if scheme not in {"ssh", "https", "unix"}:
+            raise RexError(f"refusing server scheme {scheme!r}: use ssh://, https:// (Tailscale), or a host label")
+        if scheme == "https" and not rest.split("/")[0].endswith(".ts.net"):
+            raise RexError("refusing non-Tailscale https server: Rex has no built-in auth; use https://rex.<tailnet>.ts.net or ssh://")
+        if "@" in rest and scheme == "https":
+            raise RexError("refusing credentials embedded in server URL")
+    elif not _TARGET_RE.match(server):
+        raise RexError(f"invalid server selector: {server!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +186,21 @@ _DEFAULT_MOCK_SCREEN = (
     "$ jupyter lab --no-browser\n"
     "agent: exploring the dataset; waiting on your direction.\n"
 )
+
+
+def _cap(text: str) -> str:
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= MAX_CAPTURE_BYTES:
+        return text
+    return raw[:MAX_CAPTURE_BYTES].decode("utf-8", "replace") + (
+        f"\n[truncated at {MAX_CAPTURE_BYTES} bytes by muse-rex-bridge]\n")
+
+
+def sanitize_terminal(text: str) -> str:
+    """Strip ANSI/OSC escapes so pane content/labels cannot inject
+    terminal actions (OSC 52 clipboard, hyperlinks, title spoofing)
+    into the viewer's terminal."""
+    return _CONTROL_RE.sub("", _ANSI_RE.sub("", text.replace("\t", "    ")))
 
 
 class MockRunner:
@@ -271,13 +336,9 @@ class RexClient:
     mock: bool = False
 
     def __post_init__(self) -> None:
-        if _is_anonymous_http(self.server):
-            raise RexError(
-                "refusing plain-HTTP Rex server address: Rex trusts callers "
-                "by connection, and anonymous HTTP would give full access "
-                "to anyone who can reach it. Use SSH (ssh://user@host) or "
-                "Tailscale (https://rex.<tailnet>.ts.net) instead."
-            )
+        _validate_server(self.server)
+        if not self.rex_bin or _CONTROL_RE.search(self.rex_bin):
+            raise RexError("invalid rex binary path")
 
     # -- plumbing -----------------------------------------------------------
 
@@ -295,9 +356,18 @@ class RexClient:
             meaning = EXIT_CODE_MEANINGS.get(
                 result.returncode, f"exit code {result.returncode}"
             )
-            message = f"rex {' '.join(args)} failed ({meaning})"
+            # Never echo send text / api payloads into errors or logs:
+            # they may contain secrets typed into a terminal.
+            safe = [args[0]] + ["<redacted>" if a not in {
+                "-s", "-b", "-w", "--json", "call"} and i > 0 else a
+                for i, a in enumerate(args[1:], 1)] if args and args[0] in {"send", "api"} else list(args)
+            message = f"rex {' '.join(safe)} failed ({meaning})"
             if detail:
                 message += f": {detail}"
+            if result.returncode == 124 and args and args[0] in {"send", "api"}:
+                message += ("\nWARNING: delivery unknown — input may have "
+                            "reached the terminal before the timeout. "
+                            "Capture the pane before retrying; do not blind-retry.")
             if result.returncode == 4:
                 message += (
                     "\nHint: check the Rex server is running and reachable "
@@ -354,7 +424,12 @@ class RexClient:
             return report
         if isinstance(version, dict):
             report["version"] = version.get(
-                "rex_version", version.get("version", version))
+                "rex_version", version.get("version"))
+            rev = version.get("api_revision")
+            if report["version"] is None or not isinstance(rev, int):
+                report["error"] = "unexpected server.version shape (not a Rex server?)"
+                return report
+            report["api_revision"] = rev
         else:
             report["version"] = version
         report["ok"] = True
@@ -368,9 +443,21 @@ class RexClient:
         except json.JSONDecodeError as exc:
             raise RexError(f"could not parse `rex ls --json` output: {exc}") from exc
         sessions = payload.get("sessions") if isinstance(payload, dict) else None
-        if not isinstance(sessions, list):
+        if not isinstance(sessions, list) or not all(
+                isinstance(s, dict)
+                and isinstance(s.get("session_id"), str)
+                and isinstance(s.get("label", ""), str) for s in sessions):
             raise RexError("unexpected `rex ls --json` shape: missing 'sessions' list")
         return sessions
+
+    def _resolve_session(self, target: str) -> Optional[dict]:
+        """Exact session match; raises on duplicate-label ambiguity."""
+        matches = [s for s in self.sessions()
+                   if target in (s.get("label"), s.get("session_id"))]
+        if len(matches) > 1:
+            raise RexError(
+                f"ambiguous session target {target!r}: {len(matches)} sessions match; use a session id")
+        return matches[0] if matches else None
 
     def capture(self, target: str) -> str:
         """Return the current screen text for a session or terminal block.
@@ -382,17 +469,18 @@ class RexClient:
         "block target not found", while ``-s <session-label>`` prints
         the session's focused terminal.
         """
-        if not target.strip():
-            raise RexError("capture needs a session/block id or label")
+        _validate_target(target, "capture")
         if target.startswith("block:"):
-            return self._run("capture", "-b", target).stdout
-        for session in self.sessions():
-            if target in (session.get("label"), session.get("session_id")):
-                return self._run("capture", "-s", target).stdout
-        return self._run("capture", "-b", target).stdout
+            return _cap(self._run("capture", "-b", target).stdout)
+        session = self._resolve_session(target)
+        if session is not None:
+            # Pass immutable id, not label: labels can duplicate/rename
+            # between ls and capture (TOCTOU / wrong-pane).
+            return _cap(self._run("capture", "-s", session["session_id"]).stdout)
+        return _cap(self._run("capture", "-b", target).stdout)
 
     def send(self, session: str, text: str, window: Optional[int] = None,
-             *, approved: bool = False) -> None:
+             *, approved: bool = False, multiline: bool = False) -> None:
         """Type *text* into a session's terminal.
 
         Guarded: without ``approved=True`` (the CLI's ``--yes`` flag) this
@@ -404,8 +492,27 @@ class RexClient:
                 "refusing to send input without explicit approval: "
                 "re-run with --yes once the user has approved this exact text"
             )
-        if not session.strip():
-            raise RexError("send needs a session id or label")
+        _validate_target(session, "send")
+        if window is not None and not (0 <= window <= 999):
+            raise RexError("window must be between 0 and 999")
+        if not text.strip():
+            raise RexError("refusing to send empty text (a bare Enter approves whatever prompt is waiting)")
+        if text.lstrip().startswith("-"):
+            raise RexError("refusing flag-like send text (could be parsed as rex flags, not typed)")
+        if "\n" in text.strip() and not multiline:
+            raise RexError("refusing multiline send without multiline=True/--multiline: each line executes separately")
+        if len(text.encode("utf-8", "replace")) > MAX_SEND_BYTES:
+            raise RexError(f"refusing to send more than {MAX_SEND_BYTES} bytes at once")
+        if _CONTROL_RE.search(text):
+            raise RexError(
+                "refusing to send terminal control characters (ESC/Ctrl-*) "
+                "in text; they can trigger terminal actions beyond typing")
+        # Verify the exact target exists before typing into anything:
+        # a typo'd/ambiguous label must never land in the wrong pane.
+        resolved = self._resolve_session(session)
+        if resolved is None:
+            raise RexError(f"session not found: {session!r} (see `sessions`)")
+        session = resolved["session_id"]
         # `rex send` types TEXT exactly, with no newline added (verified
         # against Rex 1.0.1, 2026-12-12): without one, a command sits
         # unexecuted at the prompt. Append a newline unless present.
@@ -418,14 +525,21 @@ class RexClient:
         self._run(*args)
 
     def api(self, method: str, json_args: Optional[str] = None,
-            session: Optional[str] = None):
+            session: Optional[str] = None, *, approved: bool = False):
         """Call a Rex server API method; returns parsed JSON when possible.
 
         ``json_args`` is validated locally first, so malformed JSON never
         reaches the rex binary.
         """
-        if not method.strip():
+        if not _METHOD_RE.match(method or ""):
             raise RexError("api needs a method name, e.g. server.version")
+        if method not in READ_ONLY_METHODS and not approved:
+            raise ApprovalRequired(
+                f"refusing mutating/unknown api method {method!r} without "
+                "explicit approval: re-run with --yes once approved. "
+                f"Read-only methods: {', '.join(sorted(READ_ONLY_METHODS))}")
+        if session:
+            _validate_target(session, "api")
         args = ["api", "call"]
         if session:
             args += ["-s", session]
@@ -504,6 +618,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="window (tab) number within the session")
     p_send.add_argument("--yes", action="store_true",
                         help="explicit approval to send this input")
+    p_send.add_argument("--multiline", action="store_true",
+                        help="allow multiline text (each line executes)")
 
     p_api = sub.add_parser("api", help="call a Rex server API method")
     p_api.add_argument("method", help="e.g. server.version, session.view")
@@ -511,6 +627,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="optional JSON arguments, validated locally")
     p_api.add_argument("--session", default=None,
                        help="target session id or label")
+    p_api.add_argument("--yes", action="store_true",
+                       help="explicit approval for mutating/unknown methods")
 
     return parser
 
@@ -545,13 +663,16 @@ def _print_sessions(sessions: list[dict], as_json: bool, mock: bool) -> None:
         return
     print(f"{len(sessions)} Rex session(s):")
     for s in sessions:
-        label = s.get("label") or "(unlabelled)"
+        label = sanitize_terminal(s.get("label") or "(unlabelled)")
         print(f"  {label:<24} {s.get('session_id', '?')}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     runner: Runner = MockRunner() if args.mock else subprocess_runner
+    if args.mock:
+        print("(mock mode — no Rex server contacted; nothing is really sent)",
+              file=sys.stderr)
     try:
         client = RexClient(
             rex_bin=args.rex_bin,
@@ -571,16 +692,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.json:
                 print(json.dumps({"block": args.block, "screen": screen}, indent=2))
             else:
+                screen = sanitize_terminal(screen)
                 sys.stdout.write(screen if screen.endswith("\n") else screen + "\n")
             return 0
         if args.command == "send":
             text = " ".join(args.text)
-            client.send(args.session, text, window=args.window, approved=args.yes)
+            client.send(args.session, text, window=args.window, approved=args.yes, multiline=args.multiline)
             print(f"sent to session {args.session!r}"
                   + (" (mock)" if args.mock else ""))
             return 0
         if args.command == "api":
-            result = client.api(args.method, args.json_args, session=args.session)
+            result = client.api(args.method, args.json_args, session=args.session, approved=args.yes)
             if result is None:
                 print("(no output)")
             elif isinstance(result, (dict, list)):

@@ -29,6 +29,10 @@ class FakeRunner:
         return self.results.pop(0)
 
 
+LS_OK = RunResult(0, json.dumps({"sessions": [
+    {"session_id": "session:abc", "label": "pandas-fix"}]}), "")
+
+
 class SessionsTest(unittest.TestCase):
     def test_sessions_parsing(self):
         payload = {
@@ -87,7 +91,7 @@ class ExitCodeMappingTest(unittest.TestCase):
         self.assertIn("not found", report["error"])
 
     def test_doctor_ok_reports_version(self):
-        runner = FakeRunner(RunResult(0, json.dumps({"rex_version": "1.2.3", "platform": "linux_amd64"}), ""))
+        runner = FakeRunner(RunResult(0, json.dumps({"rex_version": "1.2.3", "platform": "linux_amd64", "api_revision": 31}), ""))
         client = RexClient(runner=runner, rex_bin="/bin/true")
         report = client.doctor()
         self.assertTrue(report["ok"])
@@ -105,19 +109,19 @@ class SendGuardTest(unittest.TestCase):
         self.assertEqual(runner.calls, [])  # nothing was executed
 
     def test_send_with_approval_builds_command(self):
-        runner = FakeRunner(RunResult(0, "", ""))
+        runner = FakeRunner(LS_OK, RunResult(0, "", ""))
         client = RexClient(runner=runner)
         client.send("pandas-fix", "run the tests", window=2, approved=True)
         self.assertEqual(
-            runner.calls,
-            [["rex", "send", "-s", "pandas-fix", "-w", "2", "run the tests\n"]],
+            runner.calls[-1],
+            ["rex", "send", "-s", "session:abc", "-w", "2", "run the tests\n"],
         )
 
     def test_send_does_not_double_newline(self):
-        runner = FakeRunner(RunResult(0, "", ""))
+        runner = FakeRunner(LS_OK, RunResult(0, "", ""))
         client = RexClient(runner=runner)
         client.send("pandas-fix", "run the tests\n", approved=True)
-        self.assertEqual(runner.calls[0][-1], "run the tests\n")
+        self.assertEqual(runner.calls[-1][-1], "run the tests\n")
 
     def test_cli_send_without_yes_exits_2(self):
         err = io.StringIO()
@@ -158,6 +162,80 @@ class SecurityTest(unittest.TestCase):
     def test_ssh_and_tailscale_servers_accepted(self):
         RexClient(server="ssh://user@host", runner=FakeRunner())
         RexClient(server="https://rex.example.ts.net", runner=FakeRunner())
+
+
+class HardeningTest(unittest.TestCase):
+    def test_flag_like_target_rejected(self):
+        client = RexClient(runner=FakeRunner())
+        for bad in ("--help", "-s", "a b", "x\x1b[31m", ""):
+            with self.assertRaises(RexError):
+                client.capture(bad)
+
+    def test_server_allowlist(self):
+        for bad in ("http://host:1234", "https://evil.example.com",
+                    "ftp://host", "-S", "ssh://user@host name",
+                    "https://user:pass@rex.x.ts.net"):
+            with self.assertRaises(RexError, msg=bad):
+                RexClient(server=bad, runner=FakeRunner())
+        for good in ("ssh://user@host", "https://rex.tail123.ts.net",
+                     "my-host", None):
+            RexClient(server=good, runner=FakeRunner())
+
+    def test_send_unknown_session_refused_before_typing(self):
+        runner = FakeRunner(LS_OK)
+        client = RexClient(runner=runner)
+        with self.assertRaises(RexError):
+            client.send("typo-label", "rm -rf /", approved=True)
+        self.assertEqual(len(runner.calls), 1)  # only ls, no send
+
+    def test_send_control_chars_and_oversize_refused(self):
+        client = RexClient(runner=MockRunner(), mock=True)
+        with self.assertRaises(RexError):
+            client.send("pandas-fix", "hi\x1b]52;c;evil\x07", approved=True)
+        with self.assertRaises(RexError):
+            client.send("pandas-fix", "x" * 40000, approved=True)
+
+    def test_api_mutating_method_needs_approval(self):
+        client = RexClient(runner=MockRunner(), mock=True)
+        with self.assertRaises(ApprovalRequired):
+            client.api("session.create", "{}")
+        client.api("server.version")  # read-only, no approval needed
+
+    def test_error_redacts_send_text(self):
+        runner = FakeRunner(LS_OK, RunResult(1, "", "boom"))
+        client = RexClient(runner=runner)
+        with self.assertRaises(RexError) as ctx:
+            client.send("pandas-fix", "export TOKEN=supersecret", approved=True)
+        self.assertNotIn("supersecret", str(ctx.exception))
+
+    def test_duplicate_label_ambiguous(self):
+        payload = {"sessions": [
+            {"session_id": "session:1", "label": "dup"},
+            {"session_id": "session:2", "label": "dup"}]}
+        runner = FakeRunner(RunResult(0, json.dumps(payload), ""))
+        with self.assertRaises(RexError):
+            RexClient(runner=runner).capture("dup")
+
+
+class Hardening2Test(unittest.TestCase):
+    def test_send_empty_multiline_flaglike_refused(self):
+        client = RexClient(runner=MockRunner(), mock=True)
+        for bad in ("", "   ", "--help", "a\nrm -rf x"):
+            with self.assertRaises(RexError, msg=repr(bad)):
+                client.send("pandas-fix", bad, approved=True)
+        client.send("pandas-fix", "a\nb", approved=True, multiline=True)
+
+    def test_sanitize_and_cap(self):
+        evil = "hi\x1b]52;c;evil\x07\x1b[31mred\x1b[0m"
+        self.assertEqual(muse_rex.sanitize_terminal(evil), "hired")
+        capped = muse_rex._cap("x" * 300000)
+        self.assertIn("truncated", capped)
+        self.assertLess(len(capped), 270000)
+
+    def test_malformed_session_entries(self):
+        runner = FakeRunner(RunResult(0, json.dumps({"sessions": ["x"]}), ""))
+        with self.assertRaises(RexError):
+            RexClient(runner=runner).sessions()
 
 
 class MockModeTest(unittest.TestCase):
