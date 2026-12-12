@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""muse-rex-bridge: a small, safe bridge from an AI assistant to Rex.
+
+Rex (by Superlogical) is a terminal/multiplexer whose sessions keep running
+on a Rex server. This prototype wraps the official ``rex`` CLI so an
+assistant such as Muse can:
+
+* check that Rex is reachable (``doctor``),
+* list sessions (``sessions``),
+* read a terminal pane's screen (``capture``),
+* type into a terminal *only with explicit approval* (``send --yes``), and
+* call the Rex server API as JSON (``api``).
+
+Design notes
+------------
+* Python 3 standard library only; no third-party dependencies.
+* All subprocess execution goes through an injectable ``runner`` callable,
+  so the client is unit-testable and reusable as the backend of a future
+  Muse custom connector / skill.
+* ``--mock`` mode (or ``MUSE_REX_MOCK=1``) returns canned, realistic data
+  without a ``rex`` binary, so the whole CLI can be demoed before a real
+  Rex server is reachable.
+
+Security model
+--------------
+A Rex server trusts callers by connection: anything that can reach the
+server can do anything the server can, including starting programs. This
+bridge therefore expects the server to be reached only over SSH
+(``ssh://user@host``) or Tailscale (``https://rex.<tailnet>.ts.net``).
+It refuses plain-HTTP server addresses, which would require Rex's
+``--allow-anonymous`` mode and grant full access to anyone who can reach
+the port. Sending input to a terminal additionally requires an explicit
+``--yes`` flag on every invocation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Sequence
+
+__version__ = "0.1.0"
+
+# Rex CLI exit codes (from the official Rex docs).
+EXIT_CODE_MEANINGS = {
+    0: "ok",
+    1: "command failed",
+    2: "invalid CLI usage",
+    3: "target not found or ambiguous",
+    4: "server unreachable",
+    130: "interrupted",
+}
+
+
+@dataclass
+class RunResult:
+    """Result of running one external command."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+# A runner takes an argv list and returns a RunResult. Tests inject fakes;
+# production uses subprocess_runner below.
+Runner = Callable[[Sequence[str]], RunResult]
+
+
+def subprocess_runner(argv: Sequence[str]) -> RunResult:
+    """Run *argv* with subprocess, capturing output as text."""
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError:
+        return RunResult(127, "", f"executable not found: {argv[0]}")
+    except subprocess.TimeoutExpired:
+        return RunResult(124, "", f"timed out after 30s: {' '.join(argv)}")
+    return RunResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+class RexError(Exception):
+    """A rex CLI invocation failed; carries the mapped exit code."""
+
+    def __init__(self, message: str, exit_code: Optional[int] = None):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+    @property
+    def meaning(self) -> str:
+        if self.exit_code is None:
+            return "error"
+        return EXIT_CODE_MEANINGS.get(self.exit_code, f"exit code {self.exit_code}")
+
+
+class ApprovalRequired(RexError):
+    """Raised when a guarded action is attempted without explicit approval."""
+
+
+def _is_anonymous_http(server: Optional[str]) -> bool:
+    """True for plain-HTTP server addresses (never safe for Rex)."""
+    return bool(server) and server.lower().startswith("http://")
+
+
+# ---------------------------------------------------------------------------
+# Mock data / runner
+# ---------------------------------------------------------------------------
+
+MOCK_SESSIONS = {
+    "sessions": [
+        {"session_id": "session:11111111-1111-4111-8111-111111111111", "label": "pandas-fix"},
+        {"session_id": "session:22222222-2222-4222-8222-222222222222", "label": "ski-dashboard"},
+        {"session_id": "session:33333333-3333-4333-8333-333333333333", "label": "data-exploration"},
+    ]
+}
+
+MOCK_SCREENS = {
+    "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa": (
+        "$ python -m pytest tests/test_value_counts.py -q\n"
+        "............................                                     [100%]\n"
+        "28 passed in 4.12s\n"
+        "agent: fix verified; ready for review when you are.\n"
+    ),
+}
+
+_DEFAULT_MOCK_SCREEN = (
+    "$ jupyter lab --no-browser\n"
+    "agent: exploring the dataset; waiting on your direction.\n"
+)
+
+
+class MockRunner:
+    """Runner that returns canned Rex output without a rex binary.
+
+    It recognises the same argv shapes RexClient builds, so mock mode
+    exercises the real parsing/formatting code paths.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str]) -> RunResult:
+        args = list(argv)
+        self.calls.append(args)
+        # Strip the binary and any global "-S <server>" selector.
+        rest = args[1:]
+        if rest[:1] == ["-S"]:
+            rest = rest[2:]
+        if not rest:
+            return RunResult(2, "", "mock: no command given")
+
+        cmd, tail = rest[0], rest[1:]
+        if cmd == "ls":
+            return RunResult(0, json.dumps(MOCK_SESSIONS), "")
+        if cmd == "capture":
+            block = tail[tail.index("-b") + 1] if "-b" in tail else ""
+            return RunResult(0, MOCK_SCREENS.get(block, _DEFAULT_MOCK_SCREEN), "")
+        if cmd == "send":
+            return RunResult(0, "", "")
+        if cmd == "api" and tail[:1] == ["call"]:
+            return self._api(tail[1:])
+        return RunResult(2, "", f"mock: unsupported command: {' '.join(rest)}")
+
+    @staticmethod
+    def _api(tail: list[str]) -> RunResult:
+        # tail may start with "-s <session>".
+        if tail[:1] == ["-s"]:
+            tail = tail[2:]
+        if not tail:
+            return RunResult(2, "", "mock: api call needs a method")
+        method = tail[0]
+        if method == "server.version":
+            return RunResult(0, json.dumps({"version": "0.0.0-mock", "mock": True}), "")
+        if method == "session.view":
+            return RunResult(
+                0,
+                json.dumps(
+                    {
+                        "mock": True,
+                        "session": MOCK_SESSIONS["sessions"][0],
+                        "windows": [{"label": "agent", "blocks": list(MOCK_SCREENS)}],
+                    }
+                ),
+                "",
+            )
+        return RunResult(0, json.dumps({"mock": True, "method": method, "result": "ok"}), "")
+
+
+# ---------------------------------------------------------------------------
+# Client
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RexClient:
+    """Thin, testable wrapper around the ``rex`` CLI.
+
+    Parameters
+    ----------
+    rex_bin:
+        Path or name of the rex binary (default ``"rex"``, overridable via
+        the ``REX_BIN`` environment variable at the CLI layer).
+    server:
+        Optional server selector passed as ``rex -S <server>``: a host
+        label from ``rex hosts``, an ``ssh://user@host`` address, or a
+        Tailscale ``https://rex.<tailnet>.ts.net`` address. Plain
+        ``http://`` addresses are refused (see module docstring).
+    runner:
+        Callable executing argv lists; defaults to subprocess. Inject a
+        fake in tests, or :class:`MockRunner` for demos.
+    mock:
+        When true, binary-presence checks are skipped and output is
+        labelled as mock data. Pair with ``MockRunner``.
+    """
+
+    rex_bin: str = "rex"
+    server: Optional[str] = None
+    runner: Runner = field(default=subprocess_runner)
+    mock: bool = False
+
+    def __post_init__(self) -> None:
+        if _is_anonymous_http(self.server):
+            raise RexError(
+                "refusing plain-HTTP Rex server address: Rex trusts callers "
+                "by connection, and anonymous HTTP would give full access "
+                "to anyone who can reach it. Use SSH (ssh://user@host) or "
+                "Tailscale (https://rex.<tailnet>.ts.net) instead."
+            )
+
+    # -- plumbing -----------------------------------------------------------
+
+    def _argv(self, *args: str) -> list[str]:
+        argv = [self.rex_bin]
+        if self.server:
+            argv += ["-S", self.server]
+        argv += list(args)
+        return argv
+
+    def _run(self, *args: str) -> RunResult:
+        result = self.runner(self._argv(*args))
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            meaning = EXIT_CODE_MEANINGS.get(
+                result.returncode, f"exit code {result.returncode}"
+            )
+            message = f"rex {' '.join(args)} failed ({meaning})"
+            if detail:
+                message += f": {detail}"
+            if result.returncode == 4:
+                message += (
+                    "\nHint: check the Rex server is running and reachable "
+                    "over SSH (rex -S ssh://user@host ls) or Tailscale "
+                    "(https://rex.<tailnet>.ts.net). Never expose it over "
+                    "plain HTTP."
+                )
+            raise RexError(message, exit_code=result.returncode)
+        return result
+
+    def binary_found(self) -> bool:
+        if self.mock:
+            return True
+        if os.path.sep in self.rex_bin:
+            return os.path.isfile(self.rex_bin) and os.access(self.rex_bin, os.X_OK)
+        return shutil.which(self.rex_bin) is not None
+
+    # -- commands -----------------------------------------------------------
+
+    def doctor(self) -> dict:
+        """Check the rex binary and, if possible, the server version."""
+        report: dict = {
+            "ok": False,
+            "mock": self.mock,
+            "rex_bin": self.rex_bin,
+            "binary_found": self.binary_found(),
+            "server": self.server or "(local default)",
+            "version": None,
+            "error": None,
+            "hints": [],
+        }
+        if not report["binary_found"]:
+            report["error"] = (
+                f"rex binary not found: {self.rex_bin!r}. Install Rex "
+                "(https://www.superlogical.com/rex/docs/installation) or "
+                "point --rex-bin / REX_BIN at it. Try --mock for a demo "
+                "without Rex installed."
+            )
+            return report
+        try:
+            version = self.api("server.version")
+        except RexError as exc:
+            report["error"] = str(exc)
+            if exc.exit_code == 4:
+                report["hints"] = [
+                    "Is the Rex server running on the target machine?",
+                    "SSH route: --server ssh://user@host (recommended).",
+                    "Tailscale route: start the server with "
+                    "`rex server start --tailscale`, then use "
+                    "--server https://rex.<tailnet>.ts.net.",
+                    "Never use plain HTTP / --allow-anonymous: it grants "
+                    "full server access to anyone who can reach the port.",
+                ]
+            return report
+        if isinstance(version, dict):
+            report["version"] = version.get("version", version)
+        else:
+            report["version"] = version
+        report["ok"] = True
+        return report
+
+    def sessions(self) -> list[dict]:
+        """List Rex sessions as dicts with at least session_id and label."""
+        result = self._run("ls", "--json")
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RexError(f"could not parse `rex ls --json` output: {exc}") from exc
+        sessions = payload.get("sessions") if isinstance(payload, dict) else None
+        if not isinstance(sessions, list):
+            raise RexError("unexpected `rex ls --json` shape: missing 'sessions' list")
+        return sessions
+
+    def capture(self, block: str) -> str:
+        """Return the current screen text of a terminal block."""
+        if not block.strip():
+            raise RexError("capture needs a block id or label")
+        return self._run("capture", "-b", block).stdout
+
+    def send(self, session: str, text: str, window: Optional[int] = None,
+             *, approved: bool = False) -> None:
+        """Type *text* into a session's terminal.
+
+        Guarded: without ``approved=True`` (the CLI's ``--yes`` flag) this
+        refuses before running anything. An assistant must get the user's
+        explicit approval before sending input to their agents.
+        """
+        if not approved:
+            raise ApprovalRequired(
+                "refusing to send input without explicit approval: "
+                "re-run with --yes once the user has approved this exact text"
+            )
+        if not session.strip():
+            raise RexError("send needs a session id or label")
+        args = ["send", "-s", session]
+        if window is not None:
+            args += ["-w", str(window)]
+        args.append(text)
+        self._run(*args)
+
+    def api(self, method: str, json_args: Optional[str] = None,
+            session: Optional[str] = None):
+        """Call a Rex server API method; returns parsed JSON when possible.
+
+        ``json_args`` is validated locally first, so malformed JSON never
+        reaches the rex binary.
+        """
+        if not method.strip():
+            raise RexError("api needs a method name, e.g. server.version")
+        args = ["api", "call"]
+        if session:
+            args += ["-s", session]
+        args.append(method)
+        if json_args is not None:
+            try:
+                json.loads(json_args)
+            except json.JSONDecodeError as exc:
+                raise RexError(f"invalid JSON arguments: {exc}") from exc
+            args.append(json_args)
+        result = self._run(*args)
+        out = result.stdout.strip()
+        if not out:
+            return None
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            return out
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="muse-rex",
+        description="Bridge from Muse (or any assistant) to a Rex server "
+                    "via the official rex CLI. See README.md for the "
+                    "security model before pointing this at a real server.",
+    )
+    parser.add_argument("--version", action="version",
+                        version=f"muse-rex-bridge {__version__}")
+    parser.add_argument(
+        "--rex-bin",
+        default=os.environ.get("REX_BIN", "rex"),
+        help="path/name of the rex binary (env: REX_BIN, default: rex)",
+    )
+    parser.add_argument(
+        "--server",
+        default=os.environ.get("REX_SERVER"),
+        help="Rex server selector: host label, ssh://user@host, or "
+             "https://rex.<tailnet>.ts.net (env: REX_SERVER). "
+             "Plain http:// is refused.",
+    )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        default=_env_flag("MUSE_REX_MOCK"),
+        help="demo mode: canned data, no rex binary needed "
+             "(env: MUSE_REX_MOCK=1)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit machine-readable JSON where supported",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("doctor", help="check rex binary + server reachability/version")
+    sub.add_parser("sessions", help="list Rex sessions")
+
+    p_capture = sub.add_parser("capture", help="print a terminal block's screen")
+    p_capture.add_argument("block", help="block id (block:<uuid>) or label")
+
+    p_send = sub.add_parser(
+        "send", help="type text into a session (requires --yes approval)")
+    p_send.add_argument("session", help="session id or label")
+    p_send.add_argument("text", nargs="+", help="text to type")
+    p_send.add_argument("--window", type=int, default=None,
+                        help="window (tab) number within the session")
+    p_send.add_argument("--yes", action="store_true",
+                        help="explicit approval to send this input")
+
+    p_api = sub.add_parser("api", help="call a Rex server API method")
+    p_api.add_argument("method", help="e.g. server.version, session.view")
+    p_api.add_argument("json_args", nargs="?", default=None,
+                       help="optional JSON arguments, validated locally")
+    p_api.add_argument("--session", default=None,
+                       help="target session id or label")
+
+    return parser
+
+
+def _print_doctor(report: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+    mode = " (mock mode)" if report["mock"] else ""
+    print(f"muse-rex-bridge doctor{mode}")
+    print(f"  rex binary : {report['rex_bin']} "
+          f"({'found' if report['binary_found'] else 'NOT FOUND'})")
+    print(f"  server     : {report['server']}")
+    if report["version"] is not None:
+        print(f"  version    : {report['version']}")
+    if report["ok"]:
+        print("  status     : OK — Rex server reachable")
+    else:
+        print(f"  status     : NOT READY — {report['error']}")
+        for hint in report["hints"]:
+            print(f"  hint       : {hint}")
+
+
+def _print_sessions(sessions: list[dict], as_json: bool, mock: bool) -> None:
+    if as_json:
+        print(json.dumps({"sessions": sessions}, indent=2))
+        return
+    if mock:
+        print("(mock data — no Rex server contacted)")
+    if not sessions:
+        print("No Rex sessions.")
+        return
+    print(f"{len(sessions)} Rex session(s):")
+    for s in sessions:
+        label = s.get("label") or "(unlabelled)"
+        print(f"  {label:<24} {s.get('session_id', '?')}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    runner: Runner = MockRunner() if args.mock else subprocess_runner
+    try:
+        client = RexClient(
+            rex_bin=args.rex_bin,
+            server=args.server,
+            runner=runner,
+            mock=args.mock,
+        )
+        if args.command == "doctor":
+            report = client.doctor()
+            _print_doctor(report, args.json)
+            return 0 if report["ok"] else 1
+        if args.command == "sessions":
+            _print_sessions(client.sessions(), args.json, args.mock)
+            return 0
+        if args.command == "capture":
+            screen = client.capture(args.block)
+            if args.json:
+                print(json.dumps({"block": args.block, "screen": screen}, indent=2))
+            else:
+                sys.stdout.write(screen if screen.endswith("\n") else screen + "\n")
+            return 0
+        if args.command == "send":
+            text = " ".join(args.text)
+            client.send(args.session, text, window=args.window, approved=args.yes)
+            print(f"sent to session {args.session!r}"
+                  + (" (mock)" if args.mock else ""))
+            return 0
+        if args.command == "api":
+            result = client.api(args.method, args.json_args, session=args.session)
+            if result is None:
+                print("(no output)")
+            elif isinstance(result, (dict, list)):
+                print(json.dumps(result, indent=2))
+            else:
+                print(result)
+            return 0
+    except ApprovalRequired as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except RexError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.exit_code if exc.exit_code else 1
+    return 2  # pragma: no cover - argparse enforces a subcommand
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

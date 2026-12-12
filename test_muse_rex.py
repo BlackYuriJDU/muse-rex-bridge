@@ -1,0 +1,207 @@
+"""Tests for muse_rex.py. Run: python3 -m unittest -v"""
+
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+import muse_rex
+from muse_rex import (
+    ApprovalRequired,
+    MockRunner,
+    RexClient,
+    RexError,
+    RunResult,
+)
+
+
+class FakeRunner:
+    """Records argv lists and replays queued RunResults."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = []
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        if not self.results:
+            raise AssertionError(f"unexpected command: {argv}")
+        return self.results.pop(0)
+
+
+class SessionsTest(unittest.TestCase):
+    def test_sessions_parsing(self):
+        payload = {
+            "sessions": [
+                {"session_id": "session:abc", "label": "pandas-fix"},
+                {"session_id": "session:def", "label": "ski-dashboard"},
+            ]
+        }
+        runner = FakeRunner(RunResult(0, json.dumps(payload), ""))
+        client = RexClient(server="ssh://user@host", runner=runner)
+        sessions = client.sessions()
+        self.assertEqual([s["label"] for s in sessions],
+                         ["pandas-fix", "ski-dashboard"])
+        self.assertEqual(
+            runner.calls,
+            [["rex", "-S", "ssh://user@host", "ls", "--json"]],
+        )
+
+    def test_sessions_bad_json(self):
+        runner = FakeRunner(RunResult(0, "not json", ""))
+        with self.assertRaises(RexError):
+            RexClient(runner=runner).sessions()
+
+    def test_sessions_missing_key(self):
+        runner = FakeRunner(RunResult(0, json.dumps({"nope": []}), ""))
+        with self.assertRaises(RexError):
+            RexClient(runner=runner).sessions()
+
+
+class ExitCodeMappingTest(unittest.TestCase):
+    def test_target_not_found_maps_exit_3(self):
+        runner = FakeRunner(RunResult(3, "", "no such block"))
+        client = RexClient(runner=runner)
+        with self.assertRaises(RexError) as ctx:
+            client.capture("block:missing")
+        self.assertEqual(ctx.exception.exit_code, 3)
+        self.assertIn("target not found or ambiguous", str(ctx.exception))
+
+    def test_unreachable_maps_exit_4_with_hints(self):
+        runner = FakeRunner(RunResult(4, "", "connection refused"))
+        client = RexClient(runner=runner, rex_bin="/bin/true")
+        report = client.doctor()
+        self.assertFalse(report["ok"])
+        self.assertIn("server unreachable", report["error"])
+        hints = " ".join(report["hints"])
+        self.assertIn("SSH", hints)
+        self.assertIn("Tailscale", hints)
+        self.assertIn("plain HTTP", hints)
+
+    def test_doctor_missing_binary(self):
+        client = RexClient(rex_bin="definitely-not-a-real-binary-xyz",
+                           runner=FakeRunner())
+        report = client.doctor()
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["binary_found"])
+        self.assertIn("not found", report["error"])
+
+    def test_doctor_ok_reports_version(self):
+        runner = FakeRunner(RunResult(0, json.dumps({"version": "1.2.3"}), ""))
+        client = RexClient(runner=runner, rex_bin="/bin/true")
+        report = client.doctor()
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["version"], "1.2.3")
+        self.assertEqual(runner.calls,
+                         [["/bin/true", "api", "call", "server.version"]])
+
+
+class SendGuardTest(unittest.TestCase):
+    def test_send_refused_without_approval(self):
+        runner = FakeRunner()
+        client = RexClient(runner=runner)
+        with self.assertRaises(ApprovalRequired):
+            client.send("pandas-fix", "run the tests")
+        self.assertEqual(runner.calls, [])  # nothing was executed
+
+    def test_send_with_approval_builds_command(self):
+        runner = FakeRunner(RunResult(0, "", ""))
+        client = RexClient(runner=runner)
+        client.send("pandas-fix", "run the tests", window=2, approved=True)
+        self.assertEqual(
+            runner.calls,
+            [["rex", "send", "-s", "pandas-fix", "-w", "2", "run the tests"]],
+        )
+
+    def test_cli_send_without_yes_exits_2(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = muse_rex.main(["--mock", "send", "pandas-fix", "hello"])
+        self.assertEqual(code, 2)
+        self.assertIn("explicit approval", err.getvalue())
+
+
+class ApiTest(unittest.TestCase):
+    def test_invalid_json_rejected_locally(self):
+        runner = FakeRunner()
+        client = RexClient(runner=runner)
+        with self.assertRaises(RexError) as ctx:
+            client.api("session.view", "{not json")
+        self.assertIn("invalid JSON", str(ctx.exception))
+        self.assertEqual(runner.calls, [])  # never reached the binary
+
+    def test_api_call_with_session_and_args(self):
+        runner = FakeRunner(RunResult(0, json.dumps({"ok": True}), ""))
+        client = RexClient(runner=runner)
+        result = client.api("session.view", '{"verbose": true}',
+                            session="pandas-fix")
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(
+            runner.calls,
+            [["rex", "api", "call", "-s", "pandas-fix", "session.view",
+              '{"verbose": true}']],
+        )
+
+
+class SecurityTest(unittest.TestCase):
+    def test_plain_http_server_refused(self):
+        with self.assertRaises(RexError) as ctx:
+            RexClient(server="http://example-host:1234", runner=FakeRunner())
+        self.assertIn("plain-HTTP", str(ctx.exception))
+
+    def test_ssh_and_tailscale_servers_accepted(self):
+        RexClient(server="ssh://user@host", runner=FakeRunner())
+        RexClient(server="https://rex.example.ts.net", runner=FakeRunner())
+
+
+class MockModeTest(unittest.TestCase):
+    def setUp(self):
+        self.client = RexClient(runner=MockRunner(), mock=True)
+
+    def test_mock_doctor(self):
+        report = self.client.doctor()
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["mock"])
+        self.assertIn("mock", str(report["version"]))
+
+    def test_mock_sessions(self):
+        labels = [s["label"] for s in self.client.sessions()]
+        self.assertIn("pandas-fix", labels)
+        self.assertIn("ski-dashboard", labels)
+
+    def test_mock_capture(self):
+        screen = self.client.capture(
+            "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        self.assertIn("passed", screen)
+
+    def test_mock_send_still_guarded(self):
+        with self.assertRaises(ApprovalRequired):
+            self.client.send("pandas-fix", "hello")
+        self.client.send("pandas-fix", "hello", approved=True)  # no raise
+
+    def test_mock_api(self):
+        self.assertEqual(self.client.api("server.version")["mock"], True)
+        view = self.client.api("session.view", session="pandas-fix")
+        self.assertEqual(view["session"]["label"], "pandas-fix")
+
+    def test_cli_mock_end_to_end(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(muse_rex.main(["--mock", "doctor"]), 0)
+            self.assertEqual(muse_rex.main(["--mock", "sessions"]), 0)
+            self.assertEqual(
+                muse_rex.main(["--mock", "--json", "sessions"]), 0)
+            self.assertEqual(
+                muse_rex.main(["--mock", "capture", "block:whatever"]), 0)
+            self.assertEqual(
+                muse_rex.main(
+                    ["--mock", "send", "pandas-fix", "hi", "--yes"]), 0)
+            self.assertEqual(
+                muse_rex.main(["--mock", "api", "server.version"]), 0)
+        text = out.getvalue()
+        self.assertIn("pandas-fix", text)
+        self.assertIn("mock", text.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,172 @@
+# muse-rex-bridge
+
+A small, safety-first bridge from an AI assistant (built for
+[Muse](https://www.meta.ai/muse), usable by any agent or script) to
+[Rex](https://www.superlogical.com/rex), Superlogical's terminal/multiplexer
+for supervising coding agents.
+
+Rex sessions keep running on a Rex server — on your desktop, a dev box, or a
+homelab — while clients connect from wherever you are. This bridge wraps the
+official `rex` CLI so an assistant can see those sessions, read a pane's
+screen, and — **only with your explicit approval** — type into a terminal.
+
+> **Status: alpha prototype.** The CLI, mock mode, and tests are complete and
+> working. Live use depends on reaching a real Rex server (see
+> [Setup](#setup-with-a-real-rex-server)); the Rex for Windows client is
+> itself still in alpha at the time of writing, while the Rex server is
+> publicly available for Windows, Linux, FreeBSD, and macOS. Expect rough
+> edges and breaking changes.
+
+## Try it now (mock mode, no Rex required)
+
+Python 3.9+, standard library only — nothing to install:
+
+```bash
+git clone https://github.com/cmaguire001/muse-rex-bridge.git
+cd muse-rex-bridge
+
+python3 muse_rex.py --mock doctor
+python3 muse_rex.py --mock sessions
+python3 muse_rex.py --mock --json sessions
+python3 muse_rex.py --mock capture block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+python3 muse_rex.py --mock api server.version
+python3 muse_rex.py --mock api session.view --session pandas-fix
+
+# Sending input is guarded: without --yes this refuses, even in mock mode.
+python3 muse_rex.py --mock send pandas-fix "run the tests"          # refused
+python3 muse_rex.py --mock send pandas-fix "run the tests" --yes    # sent (mock)
+```
+
+Mock mode (`--mock` or `MUSE_REX_MOCK=1`) returns canned, realistic data —
+a couple of data-analysis agent sessions — and exercises the exact same
+parsing and formatting code paths as live mode.
+
+## How it works
+
+```
+┌──────────────┐   subprocess    ┌───────────────┐   rex CLI    ┌──────────────────┐
+│  Muse (or    │ ──────────────► │ muse-rex-     │ ───────────► │  rex binary      │
+│  any agent / │   argv, JSON    │ bridge        │              │  (official CLI)  │
+│  script)     │ ◄────────────── │ (this repo)   │ ◄─────────── │                  │
+└──────────────┘                 └───────────────┘              └────────┬─────────┘
+                                                                        │ SSH or
+                                                                        │ Tailscale
+                                                                        ▼
+                                                               ┌──────────────────┐
+                                                               │  Rex server      │
+                                                               │  (your Windows   │
+                                                               │  PC / dev box)   │
+                                                               │                  │
+                                                               │  sessions →      │
+                                                               │  windows (tabs) →│
+                                                               │  blocks (panes)  │
+                                                               └──────────────────┘
+```
+
+The bridge is deliberately thin: all Rex interaction goes through the
+official `rex` CLI (`rex ls --json`, `rex capture`, `rex send`,
+`rex api call …`), and all subprocess execution goes through one injectable
+`runner` callable. That makes the client unit-testable and reusable as the
+backend of a future Muse custom connector/skill.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `doctor` | Checks the `rex` binary exists and reports the server version; maps Rex exit codes to clear errors (especially *server unreachable*, with SSH/Tailscale hints). |
+| `sessions` | Lists Rex sessions (`rex ls --json`); `--json` for machine-readable output. |
+| `capture <block>` | Prints a terminal block's current screen. |
+| `send <session> <text> [--window N] --yes` | Types into a terminal. **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
+| `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
+
+Global options: `--rex-bin` / `REX_BIN`, `--server` / `REX_SERVER`,
+`--mock` / `MUSE_REX_MOCK=1`, `--json`.
+
+## Security model — read this first
+
+A Rex server **trusts callers by connection**: anything that can reach the
+server can do anything the server can, including starting programs. There is
+no per-caller permission layer to fall back on. Therefore:
+
+- **Reach the server only over SSH or Tailscale.**
+  `--server ssh://user@host` (recommended) or
+  `--server https://rex.<your-tailnet>.ts.net` after starting the server
+  with `rex server start --tailscale`.
+- **Never use plain HTTP.** Rex's `--allow-anonymous` HTTP mode grants full
+  server access to anyone who can reach the port. This bridge refuses
+  `http://` server addresses outright.
+- **Sending input requires explicit approval, every time.** `send` without
+  `--yes` exits without running anything. The intended flow is: the
+  assistant proposes the exact text, the human approves, then `--yes`.
+- The bridge holds no credentials and stores nothing. SSH/Tailscale handle
+  authentication and encryption.
+
+## Setup with a real Rex server
+
+1. **Install Rex** on the machine that will hold your sessions, following
+   Superlogical's official docs:
+   <https://www.superlogical.com/rex/docs/installation>
+   (macOS/iOS apps and the Linux/FreeBSD/Windows servers are public;
+   the Windows client app is in alpha for enrolled testers.)
+2. **Make the server reachable safely** — pick one:
+   - SSH: ensure you can `ssh user@host` to that machine, or
+   - Tailscale: run `rex server start --tailscale` on it.
+3. **Point the bridge at it** (on the machine running the assistant, with
+   the `rex` binary available):
+
+   ```bash
+   export REX_SERVER="ssh://user@host"          # or https://rex.<tailnet>.ts.net
+   python3 muse_rex.py doctor
+   python3 muse_rex.py sessions
+   ```
+
+4. **Read a pane, then (with approval) send input:**
+
+   ```bash
+   python3 muse_rex.py capture block:<uuid>
+   python3 muse_rex.py send my-session "run the tests" --yes
+   ```
+
+If `doctor` reports *server unreachable*, it prints the SSH/Tailscale
+checklist. Do not "fix" reachability by exposing the server over plain HTTP.
+
+## Tests
+
+```bash
+python3 -m unittest -v
+```
+
+Stdlib `unittest` with a fake runner: session parsing, exit-code error
+mapping, the `send` approval guard, local JSON validation for `api`, the
+plain-HTTP refusal, and full mock-mode CLI runs. No Rex installation needed.
+
+## Roadmap
+
+- **Status watching** — surface Rex program-status (working / waiting /
+  done / failed) so the assistant can proactively report which agent needs
+  attention.
+- **Approval prompts in Muse** — turn the `--yes` guard into a native
+  approve/deny card showing the exact text and target session.
+- **Muse custom connector/skill packaging** — wrap `RexClient` as a proper
+  Muse connector so "check my Rex sessions" just works in chat.
+- **Windows-first polish** — setup docs and testing against the Rex for
+  Windows client as it moves from alpha to public release.
+
+## Contributing
+
+Issues are welcome; small, focused PRs too. Please keep the security model
+intact: no anonymous-HTTP support, no weakening of the `send` approval
+guard, and no new runtime dependencies without discussion. Run
+`python3 -m unittest` before submitting.
+
+## Disclosure
+
+This project was built with AI assistance (Muse, Meta's personal AI agent)
+under human direction and review, consistent with the maintainer's
+open-source practice of disclosing AI involvement. Rex is a product of
+Superlogical; this is an independent community project, not affiliated with
+or endorsed by Superlogical.
+
+## License
+
+[MIT](LICENSE)
