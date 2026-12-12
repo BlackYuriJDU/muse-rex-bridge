@@ -1,6 +1,7 @@
 """Tests for muse_rex.py. Run: python3 -m unittest -v"""
 
 import io
+import sys
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -73,7 +74,7 @@ class ExitCodeMappingTest(unittest.TestCase):
 
     def test_unreachable_maps_exit_4_with_hints(self):
         runner = FakeRunner(RunResult(4, "", "connection refused"))
-        client = RexClient(runner=runner, rex_bin="/bin/true")
+        client = RexClient(runner=runner, rex_bin=sys.executable)
         report = client.doctor()
         self.assertFalse(report["ok"])
         self.assertIn("server unreachable", report["error"])
@@ -92,12 +93,12 @@ class ExitCodeMappingTest(unittest.TestCase):
 
     def test_doctor_ok_reports_version(self):
         runner = FakeRunner(RunResult(0, json.dumps({"rex_version": "1.2.3", "platform": "linux_amd64", "api_revision": 31}), ""))
-        client = RexClient(runner=runner, rex_bin="/bin/true")
+        client = RexClient(runner=runner, rex_bin=sys.executable)
         report = client.doctor()
         self.assertTrue(report["ok"])
         self.assertEqual(report["version"], "1.2.3")
         self.assertEqual(runner.calls,
-                         [["/bin/true", "api", "call", "server.version"]])
+                         [[sys.executable, "api", "call", "server.version"]])
 
 
 class SendGuardTest(unittest.TestCase):
