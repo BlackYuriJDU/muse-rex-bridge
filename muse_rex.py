@@ -45,7 +45,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -723,6 +723,7 @@ class SetupCheck:
     status: str
     detail: str
     fix: str = ""
+    code: str = ""  # stable id the setup planner keys on
 
 
 # One PowerShell probe for the Windows-only stack. It reports service,
@@ -782,7 +783,8 @@ def run_setup_checks(
         if not tailscale:
             checks.append(SetupCheck(
                 "tailscale", "FAIL", "not installed",
-                "winget install -e --id Tailscale.Tailscale, then sign in"))
+                "winget install -e --id Tailscale.Tailscale, then sign in",
+                code="tailscale_missing"))
         else:
             result = runner([tailscale, "ip", "-4"])
             if result.returncode == 0 and result.stdout.strip().startswith("100."):
@@ -792,7 +794,8 @@ def run_setup_checks(
                 checks.append(SetupCheck(
                     "tailscale", "FAIL",
                     "installed but no tailnet address (signed in?)",
-                    "open Tailscale, sign in, and approve this device"))
+                    "open Tailscale, sign in, and approve this device",
+                    code="tailscale_signed_out"))
 
         probe = runner([which("powershell") or "powershell",
                         "-NoProfile", "-Command", _WINDOWS_PROBE])
@@ -804,7 +807,8 @@ def run_setup_checks(
             checks.append(SetupCheck(
                 "windows services", "FAIL",
                 "PowerShell probe failed; sshd/firewall/keys unknown",
-                "run `muse-rex setup` and follow steps 2-4"))
+                "run `muse-rex setup` and follow steps 2-4",
+                code="windows_probe_failed"))
         else:
             status = str(facts.get("sshd_status", "missing"))
             start = str(facts.get("sshd_start", "missing"))
@@ -815,12 +819,13 @@ def run_setup_checks(
                 checks.append(SetupCheck(
                     "openssh server", "WARN",
                     f"sshd running but startup is {start}, not Automatic",
-                    "Set-Service sshd -StartupType Automatic (elevated)"))
+                    "Set-Service sshd -StartupType Automatic (elevated)",
+                    code="sshd_not_automatic"))
             else:
                 checks.append(SetupCheck(
                     "openssh server", "FAIL", f"sshd is {status}",
                     "install/start OpenSSH Server: `muse-rex setup` step 2 "
-                    "(elevated PowerShell)"))
+                    "(elevated PowerShell)", code="sshd_missing"))
 
             if str(facts.get("firewall")) == "True":
                 checks.append(SetupCheck(
@@ -829,7 +834,8 @@ def run_setup_checks(
                 checks.append(SetupCheck(
                     "firewall", "FAIL", "SSH inbound rule missing or disabled",
                     "add the OpenSSH-Server-In-TCP rule: "
-                    "`muse-rex setup` step 3 (elevated)"))
+                    "`muse-rex setup` step 3 (elevated)",
+                    code="firewall_missing"))
 
             admin_bytes = facts.get("admin_key_bytes", -1)
             user_bytes = facts.get("user_key_bytes", -1)
@@ -849,7 +855,8 @@ def run_setup_checks(
                     "authorized_keys", "FAIL", "no SSH public key installed",
                     "add your assistant's public key: `muse-rex setup` "
                     "step 4 (admin accounts use "
-                    "administrators_authorized_keys + icacls)"))
+                    "administrators_authorized_keys + icacls)",
+                    code="authorized_keys_missing"))
 
     if not mock:
         if which("muse-rex"):
@@ -860,7 +867,7 @@ def run_setup_checks(
                 "muse-rex on PATH", "WARN",
                 "not found on PATH for this process",
                 "reopen the terminal; if still missing, install with "
-                "pipx so PATH is handled for you"))
+                "pipx so PATH is handled for you", code="path_missing"))
 
     if doctor is None:
         checks.append(SetupCheck("rex server", "SKIP", "not probed"))
@@ -873,7 +880,9 @@ def run_setup_checks(
         checks.append(SetupCheck(
             "rex server", "FAIL",
             str(doctor.get("error") or "unreachable").split(". ")[0],
-            "run `muse-rex doctor` for hints; is the Rex server started?"))
+            "run `muse-rex doctor` for hints; is the Rex server started?",
+            code=("rex_unreachable" if doctor.get("binary_found")
+                  else "rex_binary_missing")))
 
     if session_count is None:
         checks.append(SetupCheck("rex sessions", "SKIP", "not probed"))
@@ -883,7 +892,8 @@ def run_setup_checks(
     else:
         checks.append(SetupCheck(
             "rex sessions", "WARN", "server reachable but no sessions",
-            "create a session in Rex, then re-run this check"))
+            "create a session in Rex, then re-run this check",
+            code="no_sessions"))
 
     return checks
 
@@ -909,6 +919,141 @@ def format_setup_checks(checks: Sequence[SetupCheck]) -> str:
     else:
         lines.append("  next: setup looks complete - try "
                      "`muse-rex sessions`.")
+    return "\n".join(lines)
+
+
+@dataclass
+class SetupAction:
+    """One planned setup fix. ``manual`` steps need a human (sign-in,
+    pasting a public key); the rest are commands a future --apply can
+    run after explicit consent. Nothing here executes anything."""
+
+    code: str
+    description: str
+    command: str = ""
+    needs_admin: bool = False
+    manual: bool = False
+
+
+# Stable check code -> planned fix. Commands mirror the setup guide
+# exactly, so the dry-run plan and the guide can never drift apart in
+# substance. Placeholders like <public key line> are deliberate: a real
+# --apply must ask for that input, never invent or embed it.
+_SETUP_ACTIONS: dict[str, SetupAction] = {
+    "tailscale_missing": SetupAction(
+        "tailscale_missing",
+        "Install Tailscale, then sign in and approve this device",
+        "winget install -e --id Tailscale.Tailscale "
+        "--accept-source-agreements --accept-package-agreements",
+        needs_admin=True),
+    "tailscale_signed_out": SetupAction(
+        "tailscale_signed_out",
+        "Open Tailscale, sign in, and approve this device",
+        manual=True),
+    "windows_probe_failed": SetupAction(
+        "windows_probe_failed",
+        "Re-run the check from an elevated PowerShell; if it still "
+        "fails, follow `muse-rex setup` steps 2-4 manually",
+        manual=True),
+    "sshd_not_automatic": SetupAction(
+        "sshd_not_automatic",
+        "Make the OpenSSH server start automatically",
+        "Set-Service sshd -StartupType Automatic",
+        needs_admin=True),
+    "sshd_missing": SetupAction(
+        "sshd_missing",
+        "Install and start the OpenSSH server (key-only login)",
+        "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; "
+        "Start-Service sshd; Set-Service sshd -StartupType Automatic",
+        needs_admin=True),
+    "firewall_missing": SetupAction(
+        "firewall_missing",
+        "Allow inbound SSH through Windows Firewall",
+        'New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" '
+        '-DisplayName "OpenSSH Server (sshd)" -Enabled True '
+        "-Direction Inbound -Protocol TCP -Action Allow -LocalPort 22",
+        needs_admin=True),
+    "authorized_keys_missing": SetupAction(
+        "authorized_keys_missing",
+        "Add your assistant's PUBLIC key (admin accounts use "
+        "administrators_authorized_keys; never share a private key)",
+        'Add-Content C:\\ProgramData\\ssh\\administrators_authorized_keys '
+        '"<public key line>"; '
+        "icacls C:\\ProgramData\\ssh\\administrators_authorized_keys "
+        '/inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"; '
+        "Restart-Service sshd",
+        needs_admin=True, manual=True),
+    "path_missing": SetupAction(
+        "path_missing",
+        "Reopen the terminal so PATH refreshes; if muse-rex is still "
+        "not found, reinstall with pipx so PATH is handled for you",
+        "pipx install muse-rex-bridge",
+        manual=True),
+    "rex_binary_missing": SetupAction(
+        "rex_binary_missing",
+        "Install the Rex server",
+        "winget install Superlogical.Rex",
+        needs_admin=True),
+    "rex_unreachable": SetupAction(
+        "rex_unreachable",
+        "Start the Rex server, then re-run `muse-rex doctor`",
+        "rex server start",
+        manual=True),
+    "no_sessions": SetupAction(
+        "no_sessions",
+        "Create a session in Rex, then re-run `muse-rex setup --check`",
+        manual=True),
+}
+
+
+def build_setup_plan(checks: Sequence[SetupCheck]) -> list[SetupAction]:
+    """Plan fixes for every FAIL/WARN check, in checklist order.
+
+    PASS and SKIP checks need no action. An unrecognised code still
+    produces a manual action carrying the check's fix text, so a new
+    diagnostic can never silently drop out of the plan.
+    """
+    plan: list[SetupAction] = []
+    for check in checks:
+        if check.status not in ("FAIL", "WARN"):
+            continue
+        action = _SETUP_ACTIONS.get(check.code)
+        if action is None:
+            action = SetupAction(
+                check.code or check.name,
+                check.fix or f"resolve: {check.name} - {check.detail}",
+                manual=True)
+        plan.append(action)
+    return plan
+
+
+def format_setup_plan(
+    checks: Sequence[SetupCheck], plan: Sequence[SetupAction]
+) -> str:
+    """Human-readable dry-run plan. Executes nothing."""
+    lines = ["muse-rex setup --apply --dry-run "
+             "(plan only; nothing was changed)"]
+    lines.append(format_setup_checks(checks))
+    lines.append("")
+    if not plan:
+        lines.append("  plan: no actions needed - setup already passes.")
+        return "\n".join(lines)
+    admin = sum(1 for a in plan if a.needs_admin)
+    manual = sum(1 for a in plan if a.manual)
+    lines.append(f"  plan: {len(plan)} action(s)"
+                 + (f", {admin} needing an elevated PowerShell" if admin else "")
+                 + (f", {manual} needing you personally" if manual else ""))
+    for index, action in enumerate(plan, 1):
+        tags = "".join([
+            " [admin]" if action.needs_admin else "",
+            " [manual]" if action.manual else "",
+        ])
+        lines.append(f"  {index}. {action.description}{tags}")
+        if action.command:
+            lines.append(f"       {action.command}")
+    lines.append("  next: `setup --apply` itself is not implemented yet; "
+                 "run these steps manually (elevated where marked), "
+                 "then re-run `muse-rex setup --check`.")
     return "\n".join(lines)
 
 
@@ -994,6 +1139,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--check", action="store_true",
                          help="diagnose this PC's setup (read-only) "
                               "instead of printing the guide")
+    p_setup.add_argument("--apply", action="store_true",
+                         help="plan/apply setup fixes (currently "
+                              "requires --dry-run; changes nothing)")
+    p_setup.add_argument("--dry-run", action="store_true",
+                         help="with --apply: print the exact fix plan "
+                              "without changing anything")
 
     return parser
 
@@ -1044,7 +1195,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       rex_bin=args.rex_bin, server=args.server,
                       runner=runner, mock=args.mock))
         if args.command == "setup":
-            if not args.check:
+            if args.check and args.apply:
+                print("error: --check and --apply are mutually exclusive",
+                      file=sys.stderr)
+                return 2
+            if args.dry_run and not args.apply:
+                print("error: --dry-run only makes sense with --apply",
+                      file=sys.stderr)
+                return 2
+            if args.apply and not args.dry_run:
+                print("error: `setup --apply` is not implemented yet; "
+                      "run `muse-rex setup --apply --dry-run` to preview "
+                      "the exact fix plan (nothing is changed)",
+                      file=sys.stderr)
+                return 2
+            if not args.check and not args.apply:
                 print(windows_setup_guide(args.host, args.user))
                 return 0
             doctor = client.doctor()
@@ -1055,6 +1220,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             checks = run_setup_checks(
                 runner, doctor=doctor, session_count=session_count,
                 mock=args.mock)
+            if args.apply:  # --dry-run guaranteed by the guards above
+                plan = build_setup_plan(checks)
+                if args.json:
+                    print(json.dumps(
+                        {"dry_run": True,
+                         "checks": [asdict(c) for c in checks],
+                         "actions": [asdict(a) for a in plan]}, indent=2))
+                else:
+                    print(format_setup_plan(checks, plan))
+                return 1 if any(c.status == "FAIL" for c in checks) else 0
             if args.json:
                 print(json.dumps(
                     {"checks": [asdict(c) for c in checks]}, indent=2))
