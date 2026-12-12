@@ -560,6 +560,97 @@ class RexClient:
             return out
 
 
+
+# ---------------------------------------------------------------------------
+# tmux backend (same guarded interface, different multiplexer)
+# ---------------------------------------------------------------------------
+
+class TmuxClient:
+    """Guarded tmux backend: sessions/capture/send with identical safety.
+
+    Rex is the flagship backend, but most devs live in tmux (servers,
+    SSH, WSL). Same rules apply: send needs approval, target must
+    resolve exactly, control chars/multiline/empty/flag-like refused,
+    capture capped. tmux targets are session names; capture uses
+    capture-pane -p, send uses send-keys -l (literal, no key-name
+    interpretation) followed by Enter.
+    """
+
+    def __init__(self, tmux_bin: str = "tmux", runner: Runner = subprocess_runner,
+                 mock: bool = False):
+        self.tmux_bin = tmux_bin
+        self.runner = runner
+        self.mock = mock
+
+    def _run(self, *args: str) -> RunResult:
+        result = self.runner([self.tmux_bin, *args])
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            # Redact send payloads from errors, same as Rex backend.
+            safe = args[0] if args else "tmux"
+            raise RexError(f"tmux {safe} failed: {detail}" if detail else f"tmux {safe} failed",
+                           exit_code=result.returncode)
+        return result
+
+    def doctor(self) -> dict:
+        found = self.mock or shutil.which(self.tmux_bin) is not None or (
+            os.path.sep in self.tmux_bin and os.access(self.tmux_bin, os.X_OK))
+        version = None
+        ok = False
+        if found and not self.mock:
+            try:
+                version = self._run("-V").stdout.strip()
+                ok = True
+            except RexError:
+                pass
+        return {"ok": ok or self.mock, "mock": self.mock, "backend": "tmux",
+                "rex_bin": self.tmux_bin, "binary_found": found,
+                "server": "(local tmux server)", "version": version or ("mock" if self.mock else None),
+                "error": None if (ok or self.mock) else "tmux not found/reachable",
+                "hints": []}
+
+    def sessions(self) -> list[dict]:
+        if self.mock:
+            return MOCK_SESSIONS["sessions"]
+        out = self._run("list-sessions", "-F", "#{session_name}").stdout
+        return [{"session_id": name, "label": name}
+                for name in out.splitlines() if name.strip()]
+
+    def capture(self, target: str) -> str:
+        _validate_target(target, "capture")
+        names = [s["label"] for s in self.sessions()]
+        if target not in names:
+            raise RexError(f"session not found: {target!r} (see `sessions`)")
+        if self.mock:
+            return next(iter(MOCK_SCREENS.values()))
+        return _cap(self._run("capture-pane", "-p", "-t", target).stdout)
+
+    def send(self, session: str, text: str, window=None, *, approved: bool = False,
+             multiline: bool = False) -> None:
+        if not approved:
+            raise ApprovalRequired(
+                "refusing to send input without explicit approval: "
+                "re-run with --yes once the user has approved this exact text")
+        _validate_target(session, "send")
+        if not text.strip():
+            raise RexError("refusing to send empty text (a bare Enter approves whatever prompt is waiting)")
+        if text.lstrip().startswith("-"):
+            raise RexError("refusing flag-like send text")
+        if _CONTROL_RE.search(text):
+            raise RexError("refusing to send terminal control characters")
+        if len(text.encode("utf-8", "replace")) > MAX_SEND_BYTES:
+            raise RexError(f"refusing to send more than {MAX_SEND_BYTES} bytes at once")
+        if "\n" in text.strip() and not multiline:
+            raise RexError("refusing multiline send without --multiline")
+        if session not in [s["label"] for s in self.sessions()]:
+            raise RexError(f"session not found: {session!r} (see `sessions`)")
+        if self.mock:
+            return
+        target = session if window is None else f"{session}:{window}"
+        self._run("send-keys", "-t", target, "-l", text.rstrip("\n"))
+        self._run("send-keys", "-t", target, "Enter")
+
+
 def windows_setup_guide(host: str = "<your-pc>", user: str = "<you>") -> str:
     """PowerShell onboarding for reaching a Windows PC + Rex over SSH.
 
@@ -645,6 +736,9 @@ def build_parser() -> argparse.ArgumentParser:
              "(env: MUSE_REX_MOCK=1)",
     )
     parser.add_argument(
+        "--backend", choices=["rex", "tmux"], default=os.environ.get("MUSE_REX_BACKEND", "rex"),
+        help="multiplexer backend (env: MUSE_REX_BACKEND, default: rex)")
+    parser.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON where supported",
@@ -728,12 +822,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("(mock mode — no Rex server contacted; nothing is really sent)",
               file=sys.stderr)
     try:
-        client = RexClient(
-            rex_bin=args.rex_bin,
-            server=args.server,
-            runner=runner,
-            mock=args.mock,
-        )
+        client = (TmuxClient(runner=runner, mock=args.mock)
+                  if args.backend == "tmux" else RexClient(
+                      rex_bin=args.rex_bin, server=args.server,
+                      runner=runner, mock=args.mock))
         if args.command == "setup":
             print(windows_setup_guide(args.host, args.user))
             return 0
