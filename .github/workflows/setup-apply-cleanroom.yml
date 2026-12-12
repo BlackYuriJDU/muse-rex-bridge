@@ -43,6 +43,19 @@ jobs:
           python -m pip install .
           muse-rex --version
 
+      # The runner image ships sshd/firewall preconfigured, so break
+      # them deliberately: apply must repair a stopped, manual-start
+      # sshd, a disabled firewall rule, and a missing authorized_keys,
+      # not just inherit a working stack.
+      - name: Sabotage SSH stack to simulate an unconfigured PC
+        shell: pwsh
+        run: |
+          Stop-Service sshd -Force -ErrorAction SilentlyContinue
+          Set-Service sshd -StartupType Manual -ErrorAction SilentlyContinue
+          Disable-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyContinue
+          Remove-Item C:\ProgramData\ssh\administrators_authorized_keys -Force -ErrorAction SilentlyContinue
+          Write-Host "sabotaged: sshd stopped/manual, firewall rule disabled, authorized_keys removed"
+
       - name: Check before apply (expected to fail on a clean machine)
         shell: pwsh
         run: |

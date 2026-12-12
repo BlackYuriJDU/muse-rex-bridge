@@ -45,7 +45,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -72,8 +72,16 @@ class RunResult:
 Runner = Callable[[Sequence[str]], RunResult]
 
 
-def subprocess_runner(argv: Sequence[str]) -> RunResult:
-    """Run *argv* with subprocess, capturing output as text."""
+def subprocess_runner(
+    argv: Sequence[str], timeout: int = 30
+) -> RunResult:
+    """Run *argv* with subprocess, capturing output as text.
+
+    The default 30s suits rex CLI probes; setup --apply passes a much
+    longer timeout because winget installs routinely take minutes
+    (clean-room CI caught a 30s timeout killing the Tailscale install
+    and stopping the whole plan).
+    """
     try:
         proc = subprocess.run(
             list(argv),
@@ -82,7 +90,7 @@ def subprocess_runner(argv: Sequence[str]) -> RunResult:
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            timeout=30,
+            timeout=timeout,
             check=False,
         )
     except FileNotFoundError:
@@ -90,7 +98,7 @@ def subprocess_runner(argv: Sequence[str]) -> RunResult:
     except OSError as exc:
         return RunResult(126, "", f"could not execute rex binary: {exc.strerror or exc}")
     except subprocess.TimeoutExpired:
-        return RunResult(124, "", "timed out after 30s")
+        return RunResult(124, "", f"timed out after {timeout}s")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
 
 
@@ -943,7 +951,7 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
     "tailscale_missing": SetupAction(
         "tailscale_missing",
         "Install Tailscale, then sign in and approve this device",
-        "winget install -e --id Tailscale.Tailscale "
+        "winget install -e --id Tailscale.Tailscale --silent "
         "--accept-source-agreements --accept-package-agreements",
         needs_admin=True),
     "tailscale_signed_out": SetupAction(
@@ -969,9 +977,16 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
     "firewall_missing": SetupAction(
         "firewall_missing",
         "Allow inbound SSH through Windows Firewall",
-        'New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" '
+        # Enable-or-create: New-NetFirewallRule fails if a disabled
+        # rule with this name already exists (clean-room CI sabotage
+        # step proved the disabled-rule case is real).
+        "if (Get-NetFirewallRule -Name OpenSSH-Server-In-TCP "
+        "-ErrorAction SilentlyContinue) "
+        "{ Enable-NetFirewallRule -Name OpenSSH-Server-In-TCP } "
+        'else { New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" '
         '-DisplayName "OpenSSH Server (sshd)" -Enabled True '
-        "-Direction Inbound -Protocol TCP -Action Allow -LocalPort 22",
+        "-Direction Inbound -Protocol TCP -Action Allow "
+        "-LocalPort 22 }",
         needs_admin=True),
     "authorized_keys_missing": SetupAction(
         "authorized_keys_missing",
@@ -992,7 +1007,8 @@ _SETUP_ACTIONS: dict[str, SetupAction] = {
     "rex_binary_missing": SetupAction(
         "rex_binary_missing",
         "Install the Rex server",
-        "winget install Superlogical.Rex",
+        "winget install -e --id Superlogical.Rex --silent "
+        "--accept-source-agreements --accept-package-agreements",
         needs_admin=True),
     "rex_unreachable": SetupAction(
         "rex_unreachable",
@@ -1396,8 +1412,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "-NoProfile", "-Command",
                             elevation_command(program)])
 
+                action_runner: Runner = (
+                    runner if args.mock else
+                    lambda argv: subprocess_runner(argv, timeout=900))
                 result = apply_setup_plan(
-                    plan, runner, assume_yes=args.yes,
+                    plan, action_runner, assume_yes=args.yes,
                     print_fn=(lambda _msg: None) if args.json else print,
                     elevated=True if args.mock else is_elevated(),
                     relaunch=None if args.mock else relaunch,
