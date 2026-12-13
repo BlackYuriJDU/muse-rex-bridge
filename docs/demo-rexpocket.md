@@ -25,6 +25,10 @@ pane ownership (`own_block`), resize the pane, or render the
 `capture` of the same pane a phone client would display. Android
 rendering and pane-resize behavior remain untested.
 
+![RexPocket coexistence demo replay](demo-rexpocket.gif)
+
+*Animated replay of the real transcript below; phone UI simulated, no device involved.*
+
 ## Setup
 
 - Rex server with built-in Tailscale on, owner-only admission
