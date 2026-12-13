@@ -31,8 +31,37 @@ terminal.
 ![muse-rex-bridge demo: doctor, sessions, capture, and guarded send](demo.gif)
 
 The loop an assistant runs: `doctor` (is Rex reachable?) → `sessions`
-(what's running?) → `capture` (what does the pane say?) → `send --yes`
-(type, only with explicit human approval).
+(what's running?) → `capture` (what does the pane say?) → `watch`
+(tell me when it's done or stuck) → `send --yes` (type, only with
+explicit human approval).
+
+`watch` polls a pane so nobody has to babysit it: it exits when the
+agent is **done** (output quiet), **waiting** on a prompt like
+`[y/n]`, **errored**, or on **timeout** — exit codes `0/2/3/4`, so
+scripts and assistants can branch without parsing text. Read-only,
+no approval needed. Try it in mock mode:
+`muse-rex --mock watch pandas-fix --interval 1`.
+
+### Example: your agent is stuck, you're not at your desk
+
+A coding agent is refactoring in a Rex pane on your desktop. You're on your
+phone. Your assistant watches the pane so you don't have to:
+
+```bash
+$ muse-rex watch claude-work
+state=waiting target=claude-work polls=41 elapsed=204.3s
+Fix the failing tests, or revert? [y/n]
+```
+
+It reports back: *"142 tests passed, 2 failed — it's waiting on your call."*
+You approve the fix, and only then does it type:
+
+```bash
+$ muse-rex send claude-work "y — fix the failing tests" --yes
+```
+
+No raw SSH, no silent keystrokes. The assistant reads freely and notices when
+your agent needs you; typing into your terminal always passes through you.
 
 ## Quickstart
 
@@ -71,7 +100,7 @@ tailnet address. Prefer to do it by hand?
 `muse-rex setup --host my-pc --user me` prints the full guide.
 
 > **Status: alpha, live-tested.** Verified against a real Rex 1.0.1
-> server on Windows and Linux, with setup proven in clean-room CI.
+> server on Windows, Linux, and macOS, with setup proven in clean-room CI.
 > The Rex Windows client is itself in alpha; the Rex server is
 > public for Windows, Linux, FreeBSD, and macOS, so you don't need
 > the client to use this bridge today. Expect rough edges and

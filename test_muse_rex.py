@@ -606,6 +606,121 @@ class MockModeTest(unittest.TestCase):
         self.assertIn("mock", text.lower())
 
 
+class WatchTest(unittest.TestCase):
+    def fake_clock(self):
+        state = {"now": 0.0}
+        return state, (lambda: state["now"]), (
+            lambda secs: state.__setitem__("now", state["now"] + secs))
+
+    def test_classify_waiting_prompts(self):
+        for screen in (
+            "tests passed\nPush the branch? [y/n]\n",
+            "Overwrite file (y/n)\n",
+            "Do you want to proceed?\n",
+            "agent: fix the failing tests or revert?\n",
+            "Press Enter to continue\n",
+        ):
+            self.assertEqual(muse_rex.classify_screen(screen), "waiting",
+                             screen)
+
+    def test_classify_no_false_waiting_on_scrollback(self):
+        # A prompt quoted in older output, with work continuing after
+        # it, is not the agent blocked on input.
+        screen = ("docs say answer [y/n] at the prompt\n"
+                   "compiling module 12 of 40...\n")
+        self.assertEqual(muse_rex.classify_screen(screen), "running")
+
+    def test_classify_error_and_running(self):
+        self.assertEqual(muse_rex.classify_screen(
+            "Traceback (most recent call last):\n"
+            "  File \"x.py\", line 1\nValueError: boom\n"), "error")
+        self.assertEqual(muse_rex.classify_screen(
+            "142 passed, 2 failed in 9.1s\n"), "error")
+        self.assertEqual(muse_rex.classify_screen(
+            "building... 40%\n"), "running")
+        # Waiting wins over error: it is the actionable state.
+        self.assertEqual(muse_rex.classify_screen(
+            "2 failed\nFix them? [y/n]\n"), "waiting")
+
+    def test_watch_done_after_idle_polls(self):
+        _, clock, sleep = self.fake_clock()
+        result = muse_rex.watch_pane(
+            lambda: "done building\n$ \n", "work",
+            interval=5, idle_polls=2, sleep=sleep, clock=clock)
+        self.assertEqual(result["state"], "done")
+        self.assertEqual(result["polls"], 3)  # first sight + 2 unchanged
+        self.assertEqual(muse_rex.WATCH_EXIT_CODES["done"], 0)
+
+    def test_watch_waiting_and_error_exit_codes(self):
+        _, clock, sleep = self.fake_clock()
+        screens = iter(["working...\n", "still working...\n",
+                        "Push? [y/n]\n"])
+        result = muse_rex.watch_pane(
+            lambda: next(screens), "work",
+            interval=1, sleep=sleep, clock=clock)
+        self.assertEqual((result["state"], result["polls"]),
+                         ("waiting", 3))
+        self.assertEqual(muse_rex.WATCH_EXIT_CODES["waiting"], 2)
+        result = muse_rex.watch_pane(
+            lambda: "fatal: not a git repository\n", "work",
+            interval=1, sleep=sleep, clock=clock)
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(muse_rex.WATCH_EXIT_CODES["error"], 3)
+
+    def test_watch_timeout(self):
+        _, clock, sleep = self.fake_clock()
+        counter = {"n": 0}
+
+        def changing():
+            counter["n"] += 1
+            return f"progress {counter['n']}\n"
+
+        result = muse_rex.watch_pane(
+            changing, "work", interval=1, timeout=2,
+            sleep=sleep, clock=clock)
+        self.assertEqual(result["state"], "timeout")
+        self.assertEqual(muse_rex.WATCH_EXIT_CODES["timeout"], 4)
+
+    def test_watch_rejects_bad_options(self):
+        for kwargs in ({"interval": 0}, {"timeout": -1},
+                       {"idle_polls": 0}):
+            with self.assertRaises(RexError):
+                muse_rex.watch_pane(lambda: "x\n", "work", **kwargs)
+
+    def test_watch_capture_failure_propagates(self):
+        def gone():
+            raise RexError("session not found", exit_code=3)
+
+        with self.assertRaises(RexError):
+            muse_rex.watch_pane(gone, "work", interval=1,
+                                sleep=lambda s: None)
+
+    def test_cli_mock_watch_waits(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = muse_rex.main(
+                ["--mock", "watch", "pandas-fix", "--interval", "0.01"])
+        self.assertEqual(code, 2)
+        self.assertIn("state=waiting", out.getvalue())
+
+    def test_cli_mock_watch_json_and_tmux(self):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = muse_rex.main(
+                ["--mock", "--json", "watch", "pandas-fix",
+                 "--interval", "0.01"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["state"], "waiting")
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = muse_rex.main(
+                ["--mock", "--backend", "tmux", "watch", "pandas-fix",
+                 "--interval", "0.01"])
+        self.assertEqual(code, 2)
+        self.assertIn("state=waiting", out.getvalue())
+
+
+
 class PackagingTest(unittest.TestCase):
     def test_pyproject_version_matches_module_version(self):
         # A drift here means pip serves a stale cached build under an

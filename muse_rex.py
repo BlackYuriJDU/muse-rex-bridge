@@ -8,6 +8,7 @@ assistant such as Muse can:
 * check that Rex is reachable (``doctor``),
 * list sessions (``sessions``),
 * read a terminal pane's screen (``capture``),
+* watch a pane until the agent is done, waiting, or errored (``watch``),
 * type into a terminal *only with explicit approval* (``send --yes``), and
 * call the Rex server API as JSON (``api``).
 
@@ -42,6 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -195,6 +197,23 @@ _DEFAULT_MOCK_SCREEN = (
     "agent: exploring the dataset; waiting on your direction.\n"
 )
 
+# Successive session captures in mock mode evolve, so `watch` is
+# demoable end-to-end: working -> still working -> waiting on input.
+# The first screen is the long-standing MOCK_SCREENS content, so a
+# single mock `capture` behaves exactly as before.
+MOCK_WATCH_SCREENS = (
+    next(iter(MOCK_SCREENS.values())),
+    "$ python -m pytest -q\n"
+    "agent: running the full suite...\n",
+    "$ python -m pytest -q\n"
+    "312 passed in 41.07s\n"
+    "agent: all green. Push the branch and open a PR? [y/n]\n",
+)
+
+
+def _mock_watch_screen(step: int) -> str:
+    return MOCK_WATCH_SCREENS[min(step, len(MOCK_WATCH_SCREENS) - 1)]
+
 
 def _cap(text: str) -> str:
     raw = text.encode("utf-8", "replace")
@@ -220,6 +239,7 @@ class MockRunner:
 
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self._session_captures = 0
 
     def __call__(self, argv: Sequence[str]) -> RunResult:
         args = list(argv)
@@ -240,8 +260,9 @@ class MockRunner:
                 labels = {s["label"] for s in MOCK_SESSIONS["sessions"]}
                 ids = {s["session_id"] for s in MOCK_SESSIONS["sessions"]}
                 if session in labels or session in ids:
-                    return RunResult(
-                        0, next(iter(MOCK_SCREENS.values())), "")
+                    screen = _mock_watch_screen(self._session_captures)
+                    self._session_captures += 1
+                    return RunResult(0, screen, "")
                 return RunResult(2, "", f'session "{session}" not found')
             block = tail[tail.index("-b") + 1] if "-b" in tail else ""
             return RunResult(0, MOCK_SCREENS.get(block, _DEFAULT_MOCK_SCREEN), "")
@@ -596,6 +617,7 @@ class TmuxClient:
         self.tmux_bin = tmux_bin
         self.runner = runner
         self.mock = mock
+        self._mock_captures = 0
 
     def _run(self, *args: str) -> RunResult:
         result = self.runner([self.tmux_bin, *args])
@@ -637,7 +659,9 @@ class TmuxClient:
         if target not in names:
             raise RexError(f"session not found: {target!r} (see `sessions`)")
         if self.mock:
-            return next(iter(MOCK_SCREENS.values()))
+            screen = _mock_watch_screen(self._mock_captures)
+            self._mock_captures += 1
+            return screen
         return _cap(self._run("capture-pane", "-p", "-t", target).stdout)
 
     def send(self, session: str, text: str, window=None, *, approved: bool = False,
@@ -664,6 +688,132 @@ class TmuxClient:
         target = session if window is None else f"{session}:{window}"
         self._run("send-keys", "-t", target, "-l", text.rstrip("\n"))
         self._run("send-keys", "-t", target, "Enter")
+
+
+# ---------------------------------------------------------------------------
+# watch: poll a pane until the agent needs you (or finishes)
+# ---------------------------------------------------------------------------
+
+# Exit codes for `watch`, distinct per terminal state so scripts and
+# assistants can branch without parsing text. (2 also means CLI usage
+# error elsewhere, per argparse convention; the final output line /
+# JSON "state" field disambiguates.)
+WATCH_EXIT_CODES = {"done": 0, "waiting": 2, "error": 3, "timeout": 4}
+
+# Conservative prompt patterns, matched only against the last few
+# non-empty lines: a prompt the agent is blocked on sits at the
+# bottom of the screen, while "[y/n]" quoted in scrollback or docs
+# must not trigger a false "waiting".
+_WAITING_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\[(?:y/n|yes/no)\]\s*:?\s*$",
+    r"\((?:y/n|yes/no)\)\s*:?\s*$",
+    r"press enter to (?:continue|confirm)",
+    r"\bdo you want to (?:proceed|continue|allow|approve)\b.*\?\s*$",
+    r"\b(?:approve|allow|confirm|proceed)\b.*\?\s*$",
+    r"\?\s*>\s*$",          # trailing question prompt: "Fix it? >"
+    r"^[^?]{1,120}\?\s*$",   # last line is a short question
+))
+
+# Error patterns, matched against the last lines only for the same
+# reason: an old traceback in scrollback that the agent already fixed
+# should not report "error" forever. The final lines are the agent's
+# current state.
+_ERROR_RES = tuple(re.compile(p) for p in (
+    r"Traceback \(most recent call last\)",
+    r"^\s*(?:fatal|panic|ERROR|Error|error):",
+    r"\bFAILED\b",
+    r"\b[1-9]\d* failed\b",
+    r"\bcommand not found\b",
+    r"\bPermission denied\b",
+))
+
+
+def classify_screen(screen: str) -> str:
+    """Classify a pane screen as "waiting", "error", or "running".
+
+    Deliberately conservative pattern matching on the tail of the
+    sanitized screen — this is a doorbell, not understanding. "done"
+    is not decided here: a quiet screen may mean finished *or*
+    thinking, so :func:`watch_pane` infers it from unchanged output
+    over consecutive polls. Waiting is checked before error: a pane
+    asking "tests failed, fix them? [y/n]" needs the human either
+    way, and "waiting" is the actionable state.
+    """
+    lines = [ln.rstrip() for ln in sanitize_terminal(screen).splitlines()
+             if ln.strip()]
+    tail = lines[-5:]
+    if tail and any(rx.search(tail[-1]) for rx in _WAITING_RES):
+        return "waiting"
+    if any(rx.search(ln) for ln in lines[-10:] for rx in _ERROR_RES):
+        return "error"
+    return "running"
+
+
+def watch_pane(capture: Callable[[], str], target: str, *,
+               interval: float = 5.0, timeout: float = 3600.0,
+               idle_polls: int = 3,
+               sleep: Callable[[float], None] = time.sleep,
+               clock: Callable[[], float] = time.monotonic) -> dict:
+    """Poll *capture* until the pane is done, waiting, or errored.
+
+    Read-only: reuses the caller's capture path (and therefore its
+    target verification, cap, and sanitization), so no approval is
+    needed. Terminal states:
+
+    * ``waiting`` — a prompt pattern on the last line (see
+      :func:`classify_screen`); returned as soon as seen.
+    * ``error`` — an error pattern in the last lines; returned as
+      soon as seen.
+    * ``done`` — output byte-identical for *idle_polls* consecutive
+      polls after first sight (default 3 x 5s = ~15s of quiet).
+      This is inference, not proof: a long silent compile also
+      looks done. Raise --idle-polls for quiet-but-working agents.
+    * ``timeout`` — *timeout* seconds elapsed (default 3600;
+      0 disables). Checked after each poll.
+
+    A capture failure (session closed, server unreachable) propagates
+    as RexError rather than being reported as a state: the watcher
+    can no longer see the pane, and guessing would be dishonest.
+    KeyboardInterrupt likewise propagates; the CLI maps it to 130.
+    """
+    if interval <= 0:
+        raise RexError("--interval must be positive", exit_code=2)
+    if timeout < 0:
+        raise RexError("--timeout must be >= 0 (0 disables it)",
+                       exit_code=2)
+    if idle_polls < 1:
+        raise RexError("--idle-polls must be >= 1", exit_code=2)
+    start = clock()
+    polls = 0
+    previous: Optional[str] = None
+    unchanged = 0
+    while True:
+        screen = sanitize_terminal(capture())
+        polls += 1
+        state = classify_screen(screen)
+        if state in ("waiting", "error"):
+            break
+        if screen == previous:
+            unchanged += 1
+            if unchanged >= idle_polls:
+                state = "done"
+                break
+        else:
+            unchanged = 0
+            previous = screen
+        if timeout and clock() - start >= timeout:
+            state = "timeout"
+            break
+        sleep(interval)
+    lines = [ln.strip() for ln in screen.splitlines() if ln.strip()]
+    return {
+        "state": state,
+        "target": target,
+        "polls": polls,
+        "elapsed_seconds": round(clock() - start, 3),
+        "last_line": lines[-1][:200] if lines else "",
+    }
+
 
 
 def windows_setup_guide(host: str = "<your-pc>", user: str = "<you>") -> str:
@@ -1265,6 +1415,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_capture = sub.add_parser("capture", help="print a session or terminal block's screen")
     p_capture.add_argument("block", help="session label/id (from `sessions`) or block id/label")
 
+    p_watch = sub.add_parser(
+        "watch",
+        help="poll a pane until done/waiting/error/timeout "
+             "(read-only; exit 0/2/3/4)")
+    p_watch.add_argument("target",
+                         help="session label/id (from `sessions`) or block id/label")
+    p_watch.add_argument("--interval", type=float, default=5.0,
+                         help="seconds between captures (default: 5)")
+    p_watch.add_argument("--timeout", type=float, default=3600.0,
+                         help="give up after this many seconds "
+                              "(default: 3600; 0 disables)")
+    p_watch.add_argument("--idle-polls", type=int, default=3,
+                         help="unchanged polls before reporting done "
+                              "(default: 3)")
+
     p_send = sub.add_parser(
         "send", help="type text into a session (requires --yes approval)")
     p_send.add_argument("session", help="session id or label")
@@ -1488,6 +1653,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 screen = sanitize_terminal(screen)
                 sys.stdout.write(screen if screen.endswith("\n") else screen + "\n")
             return 0
+        if args.command == "watch":
+            if not args.json:
+                print(f"watching {args.target!r} every "
+                      f"{args.interval:g}s (Ctrl-C to stop)...",
+                      file=sys.stderr)
+            try:
+                result = watch_pane(
+                    lambda: client.capture(args.target), args.target,
+                    interval=args.interval, timeout=args.timeout,
+                    idle_polls=args.idle_polls)
+            except KeyboardInterrupt:
+                print("watch interrupted", file=sys.stderr)
+                return 130
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"state={result['state']} target={args.target} "
+                      f"polls={result['polls']} "
+                      f"elapsed={result['elapsed_seconds']:g}s")
+                if result["last_line"]:
+                    print(f"  last line: {result['last_line']}")
+            return WATCH_EXIT_CODES[result["state"]]
         if args.command == "send":
             text = " ".join(args.text)
             client.send(args.session, text, window=args.window, approved=args.yes, multiline=args.multiline)
