@@ -63,6 +63,11 @@ $ muse-rex send claude-work "y — fix the failing tests" --yes
 No raw SSH, no silent keystrokes. The assistant reads freely and notices when
 your agent needs you; typing into your terminal always passes through you.
 
+Rex's own agent skill lets an agent type into any pane it can target,
+and `rex wait` tells you when a job ends. muse-rex-bridge is the
+outside supervisor: it notices when an agent is done, waiting, or
+errored — and types only with your approval.
+
 ## Quickstart
 
 ```bash
