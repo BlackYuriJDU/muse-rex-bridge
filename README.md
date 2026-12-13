@@ -68,6 +68,13 @@ and `rex wait` tells you when a job ends. muse-rex-bridge is the
 outside supervisor: it notices when an agent is done, waiting, or
 errored — and types only with your approval.
 
+It also works alongside a Rex client viewing the same session: in a
+live demo, a RexPocket-style client stayed attached while `watch`
+caught an agent waiting on `[y/n]` (exit 2), an approved `y` went
+through the guard, and `watch` reported done (exit 0) — no
+ownership disruption. Transcript and honest limits:
+[docs/demo-rexpocket.md](docs/demo-rexpocket.md).
+
 ## Quickstart
 
 ```bash
