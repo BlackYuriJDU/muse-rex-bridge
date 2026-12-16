@@ -48,7 +48,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
