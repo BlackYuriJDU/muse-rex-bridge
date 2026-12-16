@@ -45,6 +45,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from typing import Callable, Optional, Sequence
 
 __version__ = "0.7.0"
@@ -122,6 +123,48 @@ class ApprovalRequired(RexError):
     """Raised when a guarded action is attempted without explicit approval."""
 
 
+# Distinct CLI exit code for a send that may have reached the pane, so
+# scripts/assistants can tell "fix the cause and retry" apart from
+# "capture the pane first; a blind retry could type/execute twice".
+EXIT_PARTIAL_DELIVERY = 5
+
+
+class DeliveryState(str, Enum):
+    """How far a two-step send (type text, then press Enter) got.
+
+    A backend reporting a nonzero exit is taken to mean that step was
+    not applied. A timeout (exit 124 from ``subprocess_runner``) means
+    the step may or may not have been applied, so it is never reported
+    as a plain failure: the state is UNCERTAIN and the caller must
+    look at the pane before doing anything else. There is no
+    exactly-once guarantee here; the transports cannot provide one.
+    """
+
+    NOT_DELIVERED = "not_delivered"
+    TEXT_DELIVERED = "text_delivered"
+    UNCERTAIN = "uncertain"
+    DELIVERED = "delivered"
+
+
+class DeliveryError(RexError):
+    """A send failed part-way; ``state`` says how far it got.
+
+    ``exit_code`` is EXIT_PARTIAL_DELIVERY for TEXT_DELIVERED /
+    UNCERTAIN (something may be sitting in, or may have executed in,
+    the pane) and the backend's own code for NOT_DELIVERED.
+    ``backend_exit_code`` always preserves the underlying code.
+    """
+
+    def __init__(self, message: str, state: DeliveryState,
+                 backend_exit_code: Optional[int] = None):
+        self.state = state
+        self.backend_exit_code = backend_exit_code
+        exit_code = (backend_exit_code
+                     if state is DeliveryState.NOT_DELIVERED
+                     else EXIT_PARTIAL_DELIVERY)
+        super().__init__(message, exit_code=exit_code)
+
+
 def _is_anonymous_http(server: Optional[str]) -> bool:
     """True for plain-HTTP server addresses (never safe for Rex)."""
     return bool(server) and server.lower().startswith("http://")
@@ -169,6 +212,107 @@ def _validate_server(server: Optional[str]) -> None:
             raise RexError("refusing credentials embedded in server URL")
     elif not _TARGET_RE.match(server):
         raise RexError(f"invalid server selector: {server!r}")
+
+
+def _validate_send(session: str, text: str, window: Optional[int], *,
+                   approved: bool, multiline: bool) -> None:
+    """Shared send guard for both backends; refuses before anything runs.
+
+    Approval is checked first so an unapproved send executes nothing,
+    whatever else is wrong with the request.
+    """
+    if not approved:
+        raise ApprovalRequired(
+            "refusing to send input without explicit approval: "
+            "re-run with --yes once the user has approved this exact text"
+        )
+    _validate_target(session, "send")
+    if window is not None and (
+            isinstance(window, bool) or not isinstance(window, int)
+            or not 0 <= window <= 999):
+        raise RexError("window must be between 0 and 999")
+    if not text.strip():
+        raise RexError("refusing to send empty text (a bare Enter approves whatever prompt is waiting)")
+    if text.lstrip().startswith("-"):
+        raise RexError("refusing flag-like send text (could be parsed as backend flags, not typed)")
+    if "\n" in text.strip() and not multiline:
+        raise RexError("refusing multiline send without multiline=True/--multiline: each line executes separately")
+    if len(text.encode("utf-8", "replace")) > MAX_SEND_BYTES:
+        raise RexError(f"refusing to send more than {MAX_SEND_BYTES} bytes at once")
+    if _CONTROL_RE.search(text):
+        raise RexError(
+            "refusing to send terminal control characters (ESC/Ctrl-*) "
+            "in text; they can trigger terminal actions beyond typing")
+
+
+def _redact_send_text(message: str, text: str) -> str:
+    """Strip the sent text out of a backend error, if it echoed it back.
+
+    Backend argv is already redacted in ``_run``; this covers a backend
+    that repeats the typed text in its own stderr, which may contain
+    secrets.
+    """
+    for candidate in {text, text.rstrip("\n")}:
+        if candidate:
+            message = message.replace(candidate, "<redacted>")
+    return message
+
+
+def _delivery_error(state: DeliveryState, step: str, cause: RexError,
+                    text: str) -> DeliveryError:
+    detail = _redact_send_text(str(cause), text)
+    if state is DeliveryState.NOT_DELIVERED:
+        message = (
+            f"send not delivered: {detail}\n"
+            "The backend reported failure on the text step, so nothing "
+            "was typed. Fix the cause, then it is safe to retry.")
+    elif state is DeliveryState.TEXT_DELIVERED:
+        message = (
+            f"send partially delivered (text typed, Enter not confirmed): "
+            f"{detail}\n"
+            "Do not resend the text. Capture the pane first; if the text "
+            "is waiting unexecuted, press Enter manually to run it or "
+            "clear the line to discard it.")
+    elif step == "text":
+        message = (
+            f"send delivery uncertain: timed out while typing the text: "
+            f"{detail}\n"
+            "The text may or may not have reached the pane, so this is "
+            "not a plain failure. Do not blind-retry or resend. Capture "
+            "the pane first and act on what is actually there.")
+    else:
+        message = (
+            f"send delivery uncertain: timed out while pressing Enter: "
+            f"{detail}\n"
+            "The text was typed and Enter may or may not have executed "
+            "it, so this is not a plain failure. Do not resend the text "
+            "or press Enter again blindly. Capture the pane first and "
+            "act on what is actually there.")
+    return DeliveryError(message, state, backend_exit_code=cause.exit_code)
+
+
+def _deliver(text: str, type_text: Callable[[], object],
+             press_enter: Callable[[], object]) -> DeliveryState:
+    """Run the two send steps, classifying any failure by delivery state.
+
+    Timeout (124) on either step is UNCERTAIN: the step may have been
+    applied before the runner gave up, so no retry is ever suggested.
+    Any other backend-reported failure is taken to mean that step was
+    not applied (see DeliveryState).
+    """
+    try:
+        type_text()
+    except RexError as exc:
+        state = (DeliveryState.UNCERTAIN if exc.exit_code == 124
+                 else DeliveryState.NOT_DELIVERED)
+        raise _delivery_error(state, "text", exc, text) from exc
+    try:
+        press_enter()
+    except RexError as exc:
+        state = (DeliveryState.UNCERTAIN if exc.exit_code == 124
+                 else DeliveryState.TEXT_DELIVERED)
+        raise _delivery_error(state, "enter", exc, text) from exc
+    return DeliveryState.DELIVERED
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +537,10 @@ class RexClient:
             message = f"rex {' '.join(safe)} failed ({meaning})"
             if detail:
                 message += f": {detail}"
-            if result.returncode == 124 and args and args[0] in {"send", "api"}:
+            # send/send-key timeouts are classified by _deliver into a
+            # DeliveryState with its own recovery message; warning here
+            # too would double-report. api has no such wrapper.
+            if result.returncode == 124 and args and args[0] == "api":
                 message += ("\nWARNING: delivery unknown — input may have "
                             "reached the terminal before the timeout. "
                             "Capture the pane before retrying; do not blind-retry.")
@@ -509,33 +656,21 @@ class RexClient:
         return _cap(self._run("capture", "-b", target).stdout)
 
     def send(self, session: str, text: str, window: Optional[int] = None,
-             *, approved: bool = False, multiline: bool = False) -> None:
-        """Type *text* into a session's terminal.
+             *, approved: bool = False,
+             multiline: bool = False) -> DeliveryState:
+        """Type *text* into a session's terminal and press Enter.
 
         Guarded: without ``approved=True`` (the CLI's ``--yes`` flag) this
         refuses before running anything. An assistant must get the user's
         explicit approval before sending input to their agents.
+
+        Returns DeliveryState.DELIVERED when both steps succeed. Any
+        failure raises DeliveryError carrying how far delivery got
+        (see DeliveryState); partial/uncertain delivery must never be
+        blind-retried.
         """
-        if not approved:
-            raise ApprovalRequired(
-                "refusing to send input without explicit approval: "
-                "re-run with --yes once the user has approved this exact text"
-            )
-        _validate_target(session, "send")
-        if window is not None and not (0 <= window <= 999):
-            raise RexError("window must be between 0 and 999")
-        if not text.strip():
-            raise RexError("refusing to send empty text (a bare Enter approves whatever prompt is waiting)")
-        if text.lstrip().startswith("-"):
-            raise RexError("refusing flag-like send text (could be parsed as rex flags, not typed)")
-        if "\n" in text.strip() and not multiline:
-            raise RexError("refusing multiline send without multiline=True/--multiline: each line executes separately")
-        if len(text.encode("utf-8", "replace")) > MAX_SEND_BYTES:
-            raise RexError(f"refusing to send more than {MAX_SEND_BYTES} bytes at once")
-        if _CONTROL_RE.search(text):
-            raise RexError(
-                "refusing to send terminal control characters (ESC/Ctrl-*) "
-                "in text; they can trigger terminal actions beyond typing")
+        _validate_send(session, text, window,
+                       approved=approved, multiline=multiline)
         # Verify the exact target exists before typing into anything:
         # a typo'd/ambiguous label must never land in the wrong pane.
         resolved = self._resolve_session(session)
@@ -553,12 +688,13 @@ class RexClient:
         if window is not None:
             args += ["-w", str(window)]
         args.append(text.rstrip("\n"))
-        self._run(*args)
         key_args = ["send-key", "-s", session]
         if window is not None:
             key_args += ["-w", str(window)]
         key_args.append("enter")
-        self._run(*key_args)
+        return _deliver(text,
+                        lambda: self._run(*args),
+                        lambda: self._run(*key_args))
 
     def api(self, method: str, json_args: Optional[str] = None,
             session: Optional[str] = None, *, approved: bool = False):
@@ -664,30 +800,27 @@ class TmuxClient:
             return screen
         return _cap(self._run("capture-pane", "-p", "-t", target).stdout)
 
-    def send(self, session: str, text: str, window=None, *, approved: bool = False,
-             multiline: bool = False) -> None:
-        if not approved:
-            raise ApprovalRequired(
-                "refusing to send input without explicit approval: "
-                "re-run with --yes once the user has approved this exact text")
-        _validate_target(session, "send")
-        if not text.strip():
-            raise RexError("refusing to send empty text (a bare Enter approves whatever prompt is waiting)")
-        if text.lstrip().startswith("-"):
-            raise RexError("refusing flag-like send text")
-        if _CONTROL_RE.search(text):
-            raise RexError("refusing to send terminal control characters")
-        if len(text.encode("utf-8", "replace")) > MAX_SEND_BYTES:
-            raise RexError(f"refusing to send more than {MAX_SEND_BYTES} bytes at once")
-        if "\n" in text.strip() and not multiline:
-            raise RexError("refusing multiline send without --multiline")
+    def send(self, session: str, text: str,
+             window: Optional[int] = None, *, approved: bool = False,
+             multiline: bool = False) -> DeliveryState:
+        """Type *text* into a tmux session and press Enter.
+
+        Same guard and delivery-state semantics as RexClient.send:
+        returns DeliveryState.DELIVERED, or raises DeliveryError
+        carrying how far delivery got.
+        """
+        _validate_send(session, text, window,
+                       approved=approved, multiline=multiline)
         if session not in [s["label"] for s in self.sessions()]:
             raise RexError(f"session not found: {session!r} (see `sessions`)")
         if self.mock:
-            return
+            return DeliveryState.DELIVERED
         target = session if window is None else f"{session}:{window}"
-        self._run("send-keys", "-t", target, "-l", text.rstrip("\n"))
-        self._run("send-keys", "-t", target, "Enter")
+        return _deliver(
+            text,
+            lambda: self._run("send-keys", "-t", target, "-l",
+                              text.rstrip("\n")),
+            lambda: self._run("send-keys", "-t", target, "Enter"))
 
 
 # ---------------------------------------------------------------------------
@@ -1693,6 +1826,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ApprovalRequired as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except DeliveryError as exc:
+        # Partial/uncertain delivery exits EXIT_PARTIAL_DELIVERY (5) so
+        # scripts do not blind-retry; not-delivered keeps the backend
+        # code. DeliveryError.exit_code already encodes that split.
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.exit_code if exc.exit_code else EXIT_PARTIAL_DELIVERY
     except RexError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return exc.exit_code if exc.exit_code else 1

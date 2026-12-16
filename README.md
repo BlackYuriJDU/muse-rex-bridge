@@ -236,7 +236,7 @@ backend of a future Muse custom connector/skill.
 | `doctor` | Checks the `rex` binary exists and reports the server version; maps Rex exit codes to clear errors (especially *server unreachable*, with SSH/Tailscale hints). |
 | `sessions` | Lists Rex sessions (`rex ls --json`); `--json` for machine-readable output. |
 | `capture <target>` | Prints a session's (label/id from `sessions`) or terminal block's current screen. |
-| `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. |
+| `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. Partial/uncertain delivery exits `5` (see below). |
 | `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
 | `setup [--check] [--apply [--dry-run] [--yes] [--public-key KEY]]` | Prints the Windows PC onboarding guide; `--check` runs the read-only PASS/WARN/FAIL diagnostic (exit 1 on any FAIL), `--apply --dry-run` prints the exact fix plan, and `--apply` executes the non-manual steps after one consent prompt (single UAC elevation if needed), then re-checks. |
 
@@ -269,6 +269,14 @@ no per-caller permission layer to fall back on. Therefore:
   immutable session id first; unknown/duplicate labels, empty text,
   flag-like text, terminal control characters, and (without
   `--multiline`) multiline text are refused.
+- **Partial delivery is reported, never blind-retried.** Typing the text
+  and pressing Enter are two backend calls. If the text lands but Enter
+  fails, or either step times out (so it may or may not have been
+  applied), `send` says so, exits `5`, and tells you to capture the pane
+  before doing anything else — resending could type or execute the text
+  twice. A backend-reported failure on the text step is reported as not
+  delivered and keeps the backend's exit code. This is not an
+  exactly-once guarantee; the underlying transports cannot provide one.
 - **Pane output is untrusted.** Capture is size-capped and ANSI/OSC
   escapes are stripped before printing, so pane content cannot inject
   terminal actions into your terminal. It can still contain secrets or
@@ -314,8 +322,9 @@ checklist. Do not "fix" reachability by exposing the server over plain HTTP.
 python3 -m unittest -v
 ```
 
-55 stdlib `unittest` tests with a fake runner: session parsing,
-exit-code error mapping, the `send`/`api` approval guards,
+Stdlib `unittest` tests with a fake runner: session parsing,
+exit-code error mapping, the `send`/`api` approval guards and
+send delivery states,
 target/server validation, output sanitization, setup
 check/plan/apply, packaging version sync, and full mock-mode CLI
 runs. No Rex installation needed. CI runs the matrix on

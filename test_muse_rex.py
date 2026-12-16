@@ -11,6 +11,8 @@ from contextlib import redirect_stderr, redirect_stdout
 import muse_rex
 from muse_rex import (
     ApprovalRequired,
+    DeliveryError,
+    DeliveryState,
     MockRunner,
     RexClient,
     RexError,
@@ -138,6 +140,131 @@ class SendGuardTest(unittest.TestCase):
             code = muse_rex.main(["--mock", "send", "pandas-fix", "hello"])
         self.assertEqual(code, 2)
         self.assertIn("explicit approval", err.getvalue())
+
+
+class DeliveryStateTest(unittest.TestCase):
+    """Two-step send: text, then Enter. Failure state must be explicit."""
+
+    SECRET_TEXT = "export TOKEN=supersecretvalue"
+
+    def _clients(self, *step_results):
+        # Each backend first resolves the session, then runs the two
+        # send steps whose results are queued here. The fake backend
+        # echoes the sent text in stderr to prove it is redacted.
+        rex_runner = FakeRunner(LS_OK, *step_results)
+        tmux_runner = FakeRunner(RunResult(0, "work\n", ""), *step_results)
+        return [
+            ("rex", RexClient(runner=rex_runner), "pandas-fix", rex_runner),
+            ("tmux", muse_rex.TmuxClient(runner=tmux_runner), "work",
+             tmux_runner),
+        ]
+
+    def test_success_returns_delivered_both_backends(self):
+        ok = RunResult(0, "", "")
+        for name, client, session, runner in self._clients(ok, ok):
+            with self.subTest(backend=name):
+                state = client.send(session, "run the tests", approved=True)
+                self.assertIs(state, DeliveryState.DELIVERED)
+                self.assertEqual(len(runner.calls), 3)
+
+    def test_delivery_failure_states_both_backends(self):
+        echo = f"backend exploded while handling {self.SECRET_TEXT}"
+        scenarios = [
+            # (step results, state, cli exit, backend code, phrases)
+            ((RunResult(1, "", echo),),
+             DeliveryState.NOT_DELIVERED, 1, 1,
+             ("not delivered", "nothing was typed", "safe to retry")),
+            ((RunResult(0, "", ""), RunResult(1, "", echo)),
+             DeliveryState.TEXT_DELIVERED, 5, 1,
+             ("partially delivered", "Do not resend",
+              "Capture the pane", "press Enter manually",
+              "clear the line")),
+            ((RunResult(124, "", echo),),
+             DeliveryState.UNCERTAIN, 5, 124,
+             ("delivery uncertain", "may or may not have reached",
+              "Do not blind-retry", "Capture the pane")),
+            ((RunResult(0, "", ""), RunResult(124, "", echo)),
+             DeliveryState.UNCERTAIN, 5, 124,
+             ("delivery uncertain", "Enter may or may not have executed",
+              "Do not resend", "Capture the pane")),
+        ]
+        for results, state, exit_code, backend_code, phrases in scenarios:
+            for name, client, session, runner in self._clients(*results):
+                with self.subTest(backend=name, state=state,
+                                  steps=len(results)):
+                    with self.assertRaises(DeliveryError) as ctx:
+                        client.send(session, self.SECRET_TEXT,
+                                    approved=True)
+                    exc = ctx.exception
+                    self.assertIs(exc.state, state)
+                    self.assertEqual(exc.exit_code, exit_code)
+                    self.assertEqual(exc.backend_exit_code, backend_code)
+                    for phrase in phrases:
+                        self.assertIn(phrase, str(exc))
+                    # Sent text never leaks, even when the backend
+                    # echoes it back in stderr.
+                    self.assertNotIn("supersecretvalue", str(exc))
+                    # No step runs after the failing one.
+                    self.assertEqual(len(runner.calls), 1 + len(results))
+                    if state is not DeliveryState.NOT_DELIVERED:
+                        self.assertNotIn("safe to retry", str(exc))
+
+    def test_send_timeout_does_not_double_warn(self):
+        # _run's generic timeout warning is for api only now; send gets
+        # the DeliveryState message instead, exactly once.
+        runner = FakeRunner(LS_OK, RunResult(124, "", "timed out"))
+        with self.assertRaises(DeliveryError) as ctx:
+            RexClient(runner=runner).send("pandas-fix", "hi",
+                                          approved=True)
+        self.assertNotIn("WARNING: delivery unknown", str(ctx.exception))
+
+    def test_api_timeout_warning_kept(self):
+        runner = FakeRunner(RunResult(124, "", "timed out"))
+        with self.assertRaises(RexError) as ctx:
+            RexClient(runner=runner).api("session.create", "{}",
+                                         approved=True)
+        self.assertNotIsInstance(ctx.exception, DeliveryError)
+        self.assertIn("WARNING: delivery unknown", str(ctx.exception))
+
+    def test_window_range_validated_both_backends(self):
+        for name, client, session, runner in self._clients():
+            with self.subTest(backend=name):
+                with self.assertRaises(RexError):
+                    client.send(session, "hi", window=1000, approved=True)
+                self.assertEqual(runner.calls, [])
+
+    def test_cli_partial_delivery_exits_5_not_delivered_keeps_code(self):
+        from unittest.mock import patch
+
+        def fake_client(error):
+            class FakeClient:
+                def __init__(self, **kwargs):
+                    pass
+
+                def send(self, *args, **kwargs):
+                    raise error
+            return FakeClient
+
+        cases = [
+            (DeliveryError("partially delivered; capture the pane",
+                           DeliveryState.TEXT_DELIVERED,
+                           backend_exit_code=1), 5),
+            (DeliveryError("delivery uncertain; capture the pane",
+                           DeliveryState.UNCERTAIN,
+                           backend_exit_code=124), 5),
+            (DeliveryError("not delivered", DeliveryState.NOT_DELIVERED,
+                           backend_exit_code=3), 3),
+        ]
+        for error, expected in cases:
+            with self.subTest(state=error.state):
+                err = io.StringIO()
+                with patch.object(muse_rex, "RexClient",
+                                  fake_client(error)), \
+                        redirect_stderr(err):
+                    code = muse_rex.main(
+                        ["send", "pandas-fix", "hi", "--yes"])
+                self.assertEqual(code, expected)
+                self.assertIn(str(error), err.getvalue())
 
 
 class ApiTest(unittest.TestCase):
